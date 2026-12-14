@@ -2,7 +2,7 @@
 <html lang="zh-HK">
 <head>
 <meta charset="UTF-8">
-<title>Tree Survey Data Checker v5</title>
+<title>Tree Survey Data Checker v9</title>
 <style>
   :root { --bg: #f5f7fa; --card: #fff; --primary: #1a73e8; --danger: #d93025; --ok: #188038; }
   * { box-sizing: border-box; }
@@ -43,14 +43,28 @@
   .type-filter .tf-btn { margin: 0; padding: 4px 12px; font-size: 0.85rem; background: #fff; color: var(--primary); border: 1px solid var(--primary); border-radius: 16px; }
   h3, h4 { color: #202124; }
   .nw { white-space: nowrap; }
+  .mode-opt:has(input:checked) { background: #e8f0fe !important; border-color: var(--primary) !important; color: #174ea6; }
 </style>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js"></script>
 </head>
 <body>
 <div class="container">
-  <h1>Tree Survey Data Checker <span class="small">v5</span></h1>
+  <h1>Tree Survey Data Checker <span class="small">v9</span></h1>
   <div class="subtitle">檢查 Tree Assessment Schedule、Cover Report 與相片檔名一致性（HTML 版，無需安裝）</div>
+
+  <div class="card" id="modeCard" style="padding:14px 20px;">
+    <label style="margin-bottom:8px;">調查類型 / Survey type</label>
+    <div class="mode-row" style="display:flex; gap:12px; flex-wrap:wrap; align-items:center;">
+      <label class="mode-opt" style="display:inline-flex; align-items:center; gap:6px; font-weight:600; margin:0; padding:8px 14px; border:1px solid #dadce0; border-radius:20px; cursor:pointer; background:#fff;">
+        <input type="radio" name="surveyMode" value="construction" checked style="margin:0;"> Construction（工程／TPRP）
+      </label>
+      <label class="mode-opt" style="display:inline-flex; align-items:center; gap:6px; font-weight:600; margin:0; padding:8px 14px; border:1px solid #dadce0; border-radius:20px; cursor:pointer; background:#fff;">
+        <input type="radio" name="surveyMode" value="private" style="margin:0;"> Private（私人場地）
+      </label>
+      <span class="small" id="modeHint">預設 Construction：欄位同 v5（TG-T 等）。若 Excel 係私人場地樹號（SQ-/TQ-/EQ-/QC-/T# 等），會自動用 Private 讀法</span>
+    </div>
+  </div>
 
   <div class="card">
     <div class="upload-area">
@@ -129,6 +143,179 @@ const SUFFIX_VARIANT_RE = /(_\d+|\s*\(\d+\)|\s*#\d+|\s+close\s*up)$/i;
 // Basic photo names that carry a numeric suffix variant: Crown_2, Tag (1), Whole view #2, Trunk base 2
 const BASIC_SUFFIX_VARIANT_RE = /^(tag|trunk base|whole view|crown)([_\s-]*\d+|\s*\(\d+\)|\s*#\d+)$/i;
 const BASIC_LABELS = { 'tag': 'Tag', 'trunk base': 'Trunk base', 'whole view': 'Whole view', 'crown': 'Crown' };
+
+let forcedSurveyMode = null; // set during a run when workbook IDs require Private parsing
+let modeAutoSelected = false;
+function getSelectedSurveyMode() {
+  const el = document.querySelector('input[name="surveyMode"]:checked');
+  return el && el.value === 'private' ? 'private' : 'construction';
+}
+function getSurveyMode() {
+  if (forcedSurveyMode === 'private' || forcedSurveyMode === 'construction') return forcedSurveyMode;
+  return getSelectedSurveyMode();
+}
+function isPrivateMode() { return getSurveyMode() === 'private'; }
+function updateModeHint() {
+  const hint = document.getElementById('modeHint');
+  if (!hint) return;
+  hint.textContent = getSelectedSurveyMode() === 'private'
+    ? 'Private：樹號 T / W3-T / W3-AT / ST / SQ- / TQ- / EQ- / QC-；支援 bare 同 描述相；唔強制 Tag／Whole view／Trunk base／Crown；唔跑 Suitability／座標'
+    : '預設 Construction：欄位同 v5（TG-T 等）。若 Excel 係私人場地樹號（SQ-/TQ-/EQ-/QC-/T# 等），會自動用 Private 讀法';
+}
+document.querySelectorAll('input[name="surveyMode"]').forEach(r => {
+  r.addEventListener('change', updateModeHint);
+});
+updateModeHint();
+
+const PRIVATE_TREE_ID_RE = /^(T\d+|W3-T\d+[A-Z]?|W3-AT\d+|ST\d+|(?:SQ|TQ|EQ|QC)-\d+[A-Z]?)$/i;
+const PRIVATE_PHOTO_ID_RE = /^(T\d+|W3-T\d+[A-Z]?|W3-AT\d+|ST\d+|(?:SQ|TQ|EQ|QC)-\d+[A-Z]?)_/i;
+const CONSTRUCTION_TREE_ID_RE = /^TG-T\d+/i;
+function countTreeIdsInRows(rows) {
+  let tg = 0, priv = 0;
+  const limit = Math.min(rows.length, 500);
+  for (let i = 0; i < limit; i++) {
+    const row = rows[i] || [];
+    const colLimit = Math.min(row.length, 12);
+    for (let c = 0; c < colLimit; c++) {
+      const cell = String(row[c] || '').trim();
+      if (!cell) continue;
+      if (CONSTRUCTION_TREE_ID_RE.test(cell)) tg++;
+      else if (PRIVATE_TREE_ID_RE.test(cell)) priv++;
+    }
+  }
+  return { tg, priv, total: tg + priv };
+}
+function scheduleHeaderScore(rows) {
+  const blob = rows.slice(0, 15).flat().map(x => String(x || '').toLowerCase().replace(/\s+/g, ' ')).join('|');
+  let score = 0;
+  if (/scientific/.test(blob)) score += 5;
+  if (/chinese/.test(blob)) score += 3;
+  if (/\bhealth\b/.test(blob)) score += 3;
+  if (/structural|\bstructure\b/.test(blob)) score += 2;
+  if (/\bremarks\b/.test(blob)) score += 2;
+  if (/recommend|mitigation/.test(blob)) score += 2;
+  if (/new\s*no/.test(blob)) score += 4;
+  if (/\bdbh\b|\bheight\b|crown|spread/.test(blob)) score += 2;
+  if (/tree assessment schedule|initial tree schedule/.test(blob)) score += 6;
+  if (/amenity|suitability/.test(blob)) score += 3;
+  return score;
+}
+function sheetMaxUsedCols(rows) {
+  let maxc = 0;
+  const limit = Math.min(rows.length, 40);
+  for (let i = 0; i < limit; i++) {
+    const row = rows[i] || [];
+    let last = 0;
+    for (let c = 0; c < row.length; c++) {
+      if (String(row[c] || '').trim()) last = c + 1;
+    }
+    if (last > maxc) maxc = last;
+  }
+  return maxc;
+}
+/** Pick the Tree Assessment Schedule sheet; avoid SQ/TQ/EQ coordinate-only sheets. */
+function selectTreeScheduleSheet(workbook) {
+  const names = workbook.SheetNames || [];
+  if (!names.length) return null;
+  let bestName = names[0];
+  let bestScore = -1e9;
+  for (const name of names) {
+    const sheet = workbook.Sheets[name];
+    const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+    const ids = countTreeIdsInRows(rows);
+    const sched = scheduleHeaderScore(rows);
+    const cols = sheetMaxUsedCols(rows);
+    let score = ids.total * 10 + sched * 25 + Math.min(cols, 20) * 2;
+    if (/schedule|assessment|initial|electri|centre|center/i.test(name)) score += 80;
+    if (/^工作表1$/i.test(name) && ids.total > 0 && sched >= 5) score += 40;
+    if (/^(SQ|TQ|EQ|QC)$/i.test(name) && sched < 5) score -= 400;
+    if (cols <= 4 && sched < 5) score -= 250;
+    if (ids.total === 0) score -= 120;
+    if (score > bestScore) {
+      bestScore = score;
+      bestName = name;
+    }
+  }
+  return bestName;
+}
+function detectModeFromRows(rows) {
+  const ids = countTreeIdsInRows(rows);
+  if (ids.priv > 0 && ids.tg === 0) return 'private';
+  if (ids.tg > 0 && ids.priv === 0) return 'construction';
+  if (ids.priv >= 5 && ids.priv > ids.tg * 2) return 'private';
+  if (ids.tg >= 5 && ids.tg >= ids.priv) return 'construction';
+  return null;
+}
+const SPECIES_TYPOS = {
+  'lagestroemia': 'Lagerstroemia'
+};
+function normalizeMitigation(s) {
+  return String(s || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/\.$/, '');
+}
+function isRemovedMitigation(s) {
+  const n = normalizeMitigation(s);
+  return n === 'removed' || n === 'tree removed';
+}
+function isTreeRemovalMitigation(s) {
+  const n = normalizeMitigation(s);
+  return n === 'tree removal' || n === 'removal';
+}
+function stripWordTreeMark(tid) {
+  return String(tid || '').trim().replace(/^[*#]+/, '').trim();
+}
+function normalizePrivateLocation(loc) {
+  let s = String(loc || '').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  const low = s.toLowerCase();
+  if (/^g\/?f$/i.test(s) || /ground level outside hk electric centre/i.test(s) || /ground level outside hongkong electric centre/i.test(s)) {
+    return 'G/F';
+  }
+  if (/^2\/?f$/i.test(s)) return '2/F';
+  if (/^12\/?f$/i.test(s)) return '12/F';
+  if (/bowen road/i.test(s)) return 'Bowen Road';
+  if (/subway/i.test(s)) return 'Subway';
+  if (/slope near bowen road/i.test(s)) return 'Slope near Bowen Road';
+  return s;
+}
+function locationsMatch(a, b) {
+  const na = normalizePrivateLocation(a);
+  const nb = normalizePrivateLocation(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  // already normalized G/F variants to same key
+  return na.toLowerCase() === nb.toLowerCase();
+}
+function recommendationsMatch(wordRec, excelMit) {
+  const w = normalizeMitigation(wordRec);
+  const e = normalizeMitigation(excelMit);
+  if (!w || !e) return false;
+  if (w === e) return true;
+  // Word may combine: "Crown cleaning, crown raising"
+  const wParts = w.split(/[,，]/).map(x => x.trim()).filter(Boolean);
+  if (wParts.length > 1 && wParts.every(p => e.includes(p) || p.includes(e))) return true;
+  // Tree removal vs Removed are different statuses — do not treat as match
+  return false;
+}
+function checkSpeciesSpelling(raw, treeId) {
+  const issues = [];
+  const text = String(raw || '');
+  if (!text.trim()) return issues;
+  const compact = text.replace(/\s+/g, ' ').trim();
+  const low = compact.toLowerCase();
+  Object.entries(SPECIES_TYPOS).forEach(([wrong, right]) => {
+    if (low.includes(wrong)) {
+      issues.push({
+        Tree: treeId || '—',
+        Type: '英文錯字',
+        Issue: '物種名錯字「' + wrong + '」（建議：' + right + '）',
+        Value: compact,
+        Suggest: wrong + ' → ' + right,
+        Source: 'Excel'
+      });
+    }
+  });
+  return issues;
+}
 
 function updateBtn() {
   const hasExcel = excelInput.files.length > 0;
@@ -298,25 +485,214 @@ function parsePhotoList(photoText) {
       return;
     }
     // Allow optional spaces before extension: "Tag .jpg"
-    const m = fn.match(/^(TG-T\d+)_(.+?)\s*\.(jpg|jpeg|png|gif|bmp|webp|tif|tiff)$/i);
-    if (m) {
-      const tid = m[1];
-      const desc = m[2].replace(/\s+/g, ' ').trim();
-      if (!treePhotos[tid]) treePhotos[tid] = [];
-      treePhotos[tid].push(desc);
+    // Construction: TG-T####_desc.ext
+    // Private: T# / W3-T# / W3-AT# / ST# / SQ-# / TQ-# / EQ-# / QC-#_desc.ext  OR bare ID.JPG (tree photo, no defect desc)
+    if (isPrivateMode()) {
+      const mDesc = fn.match(/^(T\d+|W3-T\d+[A-Z]?|W3-AT\d+|ST\d+|(?:SQ|TQ|EQ|QC)-\d+[A-Z]?)_(.+?)\s*\.(jpg|jpeg|png|gif|bmp|webp|tif|tiff)$/i);
+      const mBare = fn.match(/^(T\d+|W3-T\d+[A-Z]?|W3-AT\d+|ST\d+|(?:SQ|TQ|EQ|QC)-\d+[A-Z]?)\s*\.(jpg|jpeg|png|gif|bmp|webp|tif|tiff)$/i);
+      if (mDesc) {
+        const tid = mDesc[1];
+        const desc = mDesc[2].replace(/\s+/g, ' ').trim();
+        if (!treePhotos[tid]) treePhotos[tid] = [];
+        treePhotos[tid].push(desc);
+      } else if (mBare) {
+        const tid = mBare[1];
+        // Bare ID photo: counts as a photo of this tree, but has no defect description
+        if (!treePhotos[tid]) treePhotos[tid] = [];
+        // do not invent Tag/Whole view/Crown
+      } else {
+        nonPhotoEntries.push({ name: fn, path: cleaned, kind: 'unexpected-image-name' });
+      }
     } else {
-      // image but unexpected name
-      nonPhotoEntries.push({
-        name: fn,
-        path: cleaned,
-        kind: 'unexpected-image-name'
-      });
+      const m = fn.match(/^(TG-T\d+)_(.+?)\s*\.(jpg|jpeg|png|gif|bmp|webp|tif|tiff)$/i);
+      if (m) {
+        const tid = m[1];
+        const desc = m[2].replace(/\s+/g, ' ').trim();
+        if (!treePhotos[tid]) treePhotos[tid] = [];
+        treePhotos[tid].push(desc);
+      } else {
+        nonPhotoEntries.push({
+          name: fn,
+          path: cleaned,
+          kind: 'unexpected-image-name'
+        });
+      }
     }
   });
   return { treePhotos, nonPhotoEntries, rawPaths };
 }
 
+
+/** Map private photos named by Ext. No. (e.g. QC-201A) onto the Excel New No. tree key. */
+function remapPrivatePhotoIds(treePhotos, trees) {
+  const aliasToNew = {};
+  (trees || []).forEach(t => {
+    const ext = String(t.Ext_No || '').trim();
+    if (!ext || ext === t.Tree_No) return;
+    if (!PRIVATE_TREE_ID_RE.test(ext)) return;
+    aliasToNew[ext] = t.Tree_No;
+    aliasToNew[ext.toUpperCase()] = t.Tree_No;
+    aliasToNew[ext.toLowerCase()] = t.Tree_No;
+  });
+  if (!Object.keys(aliasToNew).length) return treePhotos || {};
+  const out = {};
+  Object.entries(treePhotos || {}).forEach(([tid, photos]) => {
+    const mapped = aliasToNew[tid] || aliasToNew[String(tid).toUpperCase()] || aliasToNew[String(tid).toLowerCase()] || tid;
+    if (!out[mapped]) out[mapped] = [];
+    out[mapped].push(...photos);
+  });
+  return out;
+}
+
+function parsePrivateExcelWorkbook(rows) {
+  let treeCol = -1;
+  let dataStart = -1;
+  let newNoCol = -1;
+  let extNoCol = -1;
+
+  // Scan headers first so New No. wins over Ext. No. when both exist
+  for (let i = 0; i < Math.min(30, rows.length); i++) {
+    for (let c = 0; c < (rows[i] || []).length; c++) {
+      const v = String(rows[i][c] || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (/^new\s*no\.?$/.test(v)) newNoCol = c;
+      if (/^ext\.?\s*no\.?$/.test(v)) extNoCol = c;
+    }
+  }
+
+  if (newNoCol >= 0) {
+    treeCol = newNoCol;
+    for (let i = 0; i < rows.length; i++) {
+      const cell = String((rows[i] || [])[newNoCol] || '').trim();
+      if (PRIVATE_TREE_ID_RE.test(cell)) {
+        dataStart = i;
+        break;
+      }
+    }
+  }
+
+  if (treeCol < 0) {
+    for (let i = 0; i < Math.min(30, rows.length); i++) {
+      for (let c = 0; c < (rows[i] || []).length; c++) {
+        // Prefer not to treat Ext. No. as the primary tree column when New No. header exists
+        if (extNoCol >= 0 && c === extNoCol && newNoCol >= 0) continue;
+        const cell = String(rows[i][c] || '').trim();
+        if (PRIVATE_TREE_ID_RE.test(cell)) {
+          treeCol = c;
+          dataStart = i;
+          break;
+        }
+      }
+      if (treeCol >= 0) break;
+    }
+  }
+
+  if (treeCol < 0) {
+    // fallback: header "Tree No." (but not "New No." / "Ext. No.")
+    for (let i = 0; i < Math.min(20, rows.length); i++) {
+      for (let c = 0; c < (rows[i] || []).length; c++) {
+        const raw = String(rows[i][c] || '').trim();
+        if (/^tree\s*no\.?$/i.test(raw)) {
+          treeCol = c;
+          dataStart = i + 1;
+          break;
+        }
+      }
+      if (treeCol >= 0) break;
+    }
+  }
+  if (treeCol < 0) treeCol = 0;
+  if (dataStart < 0) dataStart = 0;
+
+  // Old private layout defaults: Tree No | Scientific | Chinese | Location | DBH | Height | Spread | Health | Structure | Remarks | Proposed Mitigation
+  // When Ext. No. sits beside New No., rely on header names rather than fixed offsets for species/size fields.
+  const hasExtBeside = extNoCol >= 0 && newNoCol >= 0 && Math.abs(extNoCol - newNoCol) === 1;
+  const colMap = {
+    sci: hasExtBeside ? treeCol + 2 : treeCol + 1,
+    chi: hasExtBeside ? treeCol + 3 : treeCol + 2,
+    location: hasExtBeside ? treeCol + 4 : treeCol + 3,
+    dbh: hasExtBeside ? treeCol + 5 : treeCol + 4,
+    height: hasExtBeside ? treeCol + 6 : treeCol + 5,
+    crown: hasExtBeside ? treeCol + 7 : treeCol + 6,
+    health: hasExtBeside ? treeCol + 8 : treeCol + 7,
+    structure: hasExtBeside ? treeCol + 9 : treeCol + 8,
+    remarks: hasExtBeside ? treeCol + 10 : treeCol + 9,
+    mitigation: hasExtBeside ? treeCol + 11 : treeCol + 10,
+    form: -1,
+    extNo: extNoCol,
+    newNo: newNoCol >= 0 ? newNoCol : treeCol
+  };
+
+  const titleText = [];
+  for (let i = 0; i < dataStart; i++) {
+    const row = rows[i] || [];
+    row.forEach((cell, c) => {
+      const raw = String(cell || '').trim();
+      if (raw) titleText.push(raw);
+      const v = raw.toLowerCase().replace(/\s+/g, ' ');
+      if (v.includes('scientific')) colMap.sci = c;
+      if (v.includes('chinese')) colMap.chi = c;
+      if (v.includes('tree location') || v === 'location') colMap.location = c;
+      if (v.includes('height') && !v.includes('root')) colMap.height = c;
+      if (v === 'dbh' || v.includes('dbh')) colMap.dbh = c;
+      if (v.includes('spread') || (v.includes('crown') && v.includes('spread'))) colMap.crown = c;
+      if (v.includes('health')) colMap.health = c;
+      if (v.includes('structural') || v === 'structure' || v.startsWith('structure')) colMap.structure = c;
+      if (v === 'remarks') colMap.remarks = c;
+      // Recommendations is the private mitigation / proposed mitigation field
+      if (v.includes('recommend') || v.includes('mitigation') || v.includes('proposed mitigation')) colMap.mitigation = c;
+      // Form / Tree Form column is optional in Private
+      if (/(?:^|\b)(?:tree\s+)?form\b/.test(v) && !/format/.test(v)) colMap.form = c;
+      if (/^new\s*no\.?$/.test(v)) colMap.newNo = c;
+      if (/^ext\.?\s*no\.?$/.test(v)) colMap.extNo = c;
+    });
+  }
+  if (colMap.extNo == null) colMap.extNo = extNoCol;
+  if (colMap.newNo == null) colMap.newNo = newNoCol >= 0 ? newNoCol : treeCol;
+
+  const trees = [];
+  const seen = new Set();
+  for (let i = dataStart; i < rows.length; i++) {
+    const r = rows[i] || [];
+    const tid = String(r[treeCol] || '').trim();
+    if (!PRIVATE_TREE_ID_RE.test(tid)) continue;
+    if (seen.has(tid)) continue;
+    seen.add(tid);
+    let extVal = '';
+    if (colMap.extNo >= 0 && colMap.extNo !== treeCol) {
+      extVal = String(r[colMap.extNo] ?? '').trim();
+      if (extVal === '-' || extVal === '—' || extVal === '–') extVal = '';
+    }
+    trees.push({
+      Tree_No: tid,
+      Ext_No: extVal,
+      Tree_Group: '',
+      Scientific_Name_Raw: String(r[colMap.sci] ?? ''),
+      Chinese_Name_Raw: String(r[colMap.chi] ?? ''),
+      Scientific_Name: String(r[colMap.sci] || '').replace(/\s+/g, ' ').trim(),
+      Chinese_Name: String(r[colMap.chi] || '').trim(),
+      Location: String(r[colMap.location] || '').replace(/\s+/g, ' ').trim(),
+      Height: r[colMap.height],
+      DBH: r[colMap.dbh],
+      Crown_Spread: r[colMap.crown],
+      Amenity: '',
+      Form: colMap.form >= 0 ? String(r[colMap.form] || '').trim() : '',
+      Health: String(r[colMap.health] || '').trim(),
+      Structure: String(r[colMap.structure] || '').trim(),
+      Suitability: '',
+      Suitability_Remarks: '',
+      Conservation: '',
+      Remarks: String(r[colMap.remarks] || '').replace(/\s+/g, ' ').trim(),
+      Proposed_Mitigation: String(r[colMap.mitigation] || '').replace(/\s+/g, ' ').trim(),
+      Easting: '',
+      Northing: '',
+      Root_Level: ''
+    });
+  }
+  return { trees, excelBatch: null, titleText: titleText.join(' | '), colMap, mode: 'private', formPresent: colMap.form >= 0 };
+}
+
 function parseExcelWorkbook(rows) {
+  if (isPrivateMode()) return parsePrivateExcelWorkbook(rows);
   let treeCol = -1;
   let dataStart = 0;
   for (let i = 0; i < Math.min(25, rows.length); i++) {
@@ -423,7 +799,295 @@ function parseExcelWorkbook(rows) {
   return { trees, excelBatch, titleText: titleText.join(' | '), colMap };
 }
 
+function parsePrivateCoverHtml(html, rawText) {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(html || '<div></div>', 'text/html');
+  const tables = [...doc.querySelectorAll('table')];
+  const speciesRows = [];
+  const deadRows = [];
+  const removalRows = [];
+  const removedRows = [];
+  const recommendRows = [];
+  let speciesTotalFromTable = null;
+
+  const cellTexts = (tr) => [...tr.querySelectorAll('th,td')].map(td => (td.textContent || '').replace(/\s+/g, ' ').trim());
+
+  tables.forEach((tbl, tableIdx) => {
+    const rows = [...tbl.querySelectorAll('tr')].map(cellTexts).filter(r => r.some(c => c));
+    if (!rows.length) return;
+    const header = rows[0].map(c => c.toLowerCase()).join(' | ');
+
+    // Additional recommendations: has Recommendation column
+    if (header.includes('recommendation')) {
+      rows.slice(1).forEach(cells => {
+        let tid = '', loc = '', rec = '';
+        if (cells.length >= 4) { tid = cells[1]; loc = cells[2]; rec = cells[3]; }
+        else if (cells.length >= 3) { tid = cells[0]; loc = cells[1]; rec = cells[2]; }
+        tid = stripWordTreeMark(tid);
+        if (PRIVATE_TREE_ID_RE.test(tid) && rec) recommendRows.push({ tid, location: loc, recommendation: rec });
+      });
+      return;
+    }
+
+    // Species tables (Botanical name / Origin / Quantity) — may be split across tables
+    const looksSpeciesHeader = header.includes('botanical') ||
+      (header.includes('chinese name') && header.includes('quantity')) ||
+      (header.includes('origin') && header.includes('quantity'));
+    const looksSpeciesBody = rows.some(r => /^(exotic|native)$/i.test(r[2] || '')) ||
+      rows.some(r => /^total$/i.test(r[0] || ''));
+    if (looksSpeciesHeader || (looksSpeciesBody && !header.includes('tree no') && !header.includes('item'))) {
+      rows.forEach(cells => {
+        if (/botanical|scientific|chinese name|origin|quantity/i.test(cells.join('|'))) return;
+        if (/^total$/i.test(cells[0]) || cells.some(c => /^total$/i.test(c))) {
+          const q = cells.map(c => parseInt(String(c).replace(/,/g, ''), 10)).find(n => !isNaN(n));
+          if (q != null) speciesTotalFromTable = q;
+          return;
+        }
+        let sci = '', chi = '', qtyStr = '';
+        if (cells.length >= 4) { sci = cells[0]; chi = cells[1]; qtyStr = cells[3]; }
+        else if (cells.length >= 3) { sci = cells[0]; chi = cells[1]; qtyStr = cells[2]; }
+        if (sci && !/botanical|scientific/i.test(sci) && /^\d+$/.test(String(qtyStr).trim())) {
+          speciesRows.push({ sci: sci.trim(), chi: (chi || '').trim(), qty: parseInt(qtyStr, 10) });
+        }
+      });
+      return;
+    }
+
+    // Dead tree table: Tree No. | Scientific Name | Chinese Name | Location
+    if (header.includes('tree no') && header.includes('scientific') && header.includes('location')) {
+      rows.slice(1).forEach(cells => {
+        const tid = stripWordTreeMark(cells[0]);
+        if (PRIVATE_TREE_ID_RE.test(tid)) {
+          deadRows.push({ tid, sci: cells[1] || '', chi: cells[2] || '', location: cells[3] || '' });
+        }
+      });
+      return;
+    }
+
+    // Item | Tree No. | Location  — recommended removal (~12) then removed (~23)
+    if (header.includes('tree no') && header.includes('location') && (header.includes('item') || /^\d+$/.test(rows[1]?.[0] || ''))) {
+      const body = rows.slice(1).map(cells => {
+        let tid = '', loc = '';
+        if (cells.length >= 3 && /^\d+$/.test(cells[0])) { tid = cells[1]; loc = cells[2]; }
+        else { tid = cells[0]; loc = cells[1] || ''; }
+        const rawTid = tid;
+        tid = stripWordTreeMark(tid);
+        return { tid, location: loc, rawTid };
+      }).filter(x => PRIVATE_TREE_ID_RE.test(x.tid));
+      if (!body.length) return;
+      if (removalRows.length === 0) body.forEach(x => removalRows.push(x));
+      else body.forEach(x => removedRows.push(x));
+    }
+  });
+
+  const seenSci = new Set();
+  const speciesUnique = [];
+  speciesRows.forEach(s => {
+    const key = s.sci.toLowerCase();
+    if (seenSci.has(key)) return;
+    seenSci.add(key);
+    speciesUnique.push(s);
+  });
+
+  const coverTotal = (() => {
+    const m = (rawText || '').match(/there are (\d+) trees in total/i);
+    return m ? parseInt(m[1], 10) : speciesTotalFromTable;
+  })();
+
+  const dateIssues = [];
+  if (/Tree Survey Findings in October 2025/i.test(rawText || '') && /October 2026/i.test(rawText || '')) {
+    dateIssues.push({
+      Section: '標題', Type: '日期',
+      Quote: 'Tree Survey Findings in October 2025',
+      Problem: '正文標題寫 October 2025，但報告封面／檢驗日期為 October 2026',
+      Suggest: '核對標題年份（應為 2026？）'
+    });
+  }
+
+  const speciesSpellIssues = [];
+  speciesUnique.forEach(s => {
+    checkSpeciesSpelling(s.sci, 'Word').forEach(x => {
+      speciesSpellIssues.push({
+        Section: '物種表', Type: '英文錯字', Quote: s.sci,
+        Problem: x.Issue, Suggest: x.Suggest || ''
+      });
+    });
+  });
+  if (/Lagestroemia/i.test(rawText || '') && !speciesSpellIssues.some(x => /Lagestroemia/i.test(x.Quote))) {
+    speciesSpellIssues.push({
+      Section: '正文', Type: '英文錯字', Quote: 'Lagestroemia speciosa',
+      Problem: '物種名錯字「lagestroemia」（建議：Lagerstroemia）',
+      Suggest: 'Lagestroemia → Lagerstroemia'
+    });
+  }
+
+  return {
+    mode: 'private',
+    wordBatch: null,
+    coverTotal,
+    coverDead: deadRows.length || null,
+    coverGroup: null,
+    coverNew: null,
+    coverAlive: null,
+    rareNos: null,
+    nativeCount: null,
+    exoticCount: null,
+    groupRows: [],
+    speciesRows: speciesUnique,
+    speciesTableSum: speciesUnique.reduce((s, g) => s + g.qty, 0),
+    speciesTotalFromTable,
+    protectedMentions: [],
+    groupTableSum: 0,
+    deadRows,
+    removalRows,
+    removedRows,
+    recommendRows,
+    dateIssues,
+    speciesSpellIssues
+  };
+}
+
+function comparePrivateWord(r) {
+  const cover = r.coverMeta || {};
+  const trees = r.trees || [];
+  const byId = {};
+  trees.forEach(t => { byId[t.Tree_No] = t; });
+  const speciesDiffs = [];
+  const internal = [];
+  const locationDiffs = [];
+  const recommendDiffs = [];
+  const removalDiffs = [];
+  const removedDiffs = [];
+  const missingInExcel = [];
+  const groupDiffs = []; // unused in private
+
+  // Private species comparison: show Word quantity, Excel all rows, Excel excluding Removed, and the difference.
+  // Excel rows include trees already Removed; Word 253 covers a wider scope (slope / W3 trees not in the main sheet).
+  const excelAll = {}, excelLive = {};
+  let excelRemovedCount = 0;
+  trees.forEach(t => {
+    const s = String(t.Scientific_Name || '').replace(/\s+/g, ' ').trim();
+    excelAll[s] = (excelAll[s] || 0) + 1;
+    if (isRemovedMitigation(t.Proposed_Mitigation)) excelRemovedCount++;
+    else excelLive[s] = (excelLive[s] || 0) + 1;
+  });
+  const findKey = (obj, name) => Object.keys(obj).find(k => k.toLowerCase() === String(name).toLowerCase());
+  const speciesTable = [];
+  (cover.speciesRows || []).forEach(sr => {
+    const kAll = findKey(excelAll, sr.sci);
+    const a = kAll ? excelAll[kAll] : 0;
+    const kLive = findKey(excelLive, sr.sci);
+    const lv = kLive ? excelLive[kLive] : 0;
+    let note;
+    if (!kAll) note = 'Excel 主表無此物種';
+    else if (a === sr.qty) note = '✓ 與 Excel 全部相符';
+    else if (lv === sr.qty) note = '✓ 與 Excel（不含 Removed）相符';
+    else note = '數量不符';
+    speciesTable.push([sr.sci, sr.chi, sr.qty, a, lv, a - sr.qty, note]);
+    if (note === '數量不符' || note === 'Excel 主表無此物種') {
+      speciesDiffs.push([sr.sci, sr.chi, kAll ? a : '-', sr.qty, note + (kAll ? '（Excel 不含 Removed：' + lv + '）' : '')]);
+    }
+  });
+  Object.keys(excelAll).forEach(name => {
+    if (!(cover.speciesRows || []).some(x => x.sci.toLowerCase() === name.toLowerCase())) {
+      const a = excelAll[name], lv = excelLive[name] || 0;
+      speciesTable.push([name, '', '-', a, lv, '', 'Word 物種表未列出']);
+      speciesDiffs.push([name, '', a, '-', 'Word 物種表未列出（Excel 不含 Removed：' + lv + '）']);
+    }
+  });
+  const liveTotal = trees.length - excelRemovedCount;
+  const wordOnlySpecies = speciesTable.filter(x => x[6] === 'Excel 主表無此物種');
+  const wordOnlyQty = wordOnlySpecies.reduce((s, x) => s + (+x[2] || 0), 0);
+  const speciesSummary = {
+    wordTotal: cover.coverTotal,
+    wordTableSum: cover.speciesTableSum,
+    excelAll: trees.length,
+    excelRemoved: excelRemovedCount,
+    excelLive: liveTotal,
+    wordOnlySpecies: wordOnlySpecies.length,
+    wordOnlyQty,
+    diffRows: speciesDiffs.length,
+    matchAll: speciesTable.filter(x => x[6] === '✓ 與 Excel 全部相符').length,
+    matchLive: speciesTable.filter(x => x[6] === '✓ 與 Excel（不含 Removed）相符').length
+  };
+
+  if (cover.coverTotal != null) {
+    internal.push(['Word 物種表總數 vs Excel 主表棵數', cover.coverTotal, trees.length + '（其中 Removed ' + excelRemovedCount + '，不含 Removed ' + liveTotal + '）',
+      cover.coverTotal === trees.length ? '✓' : '範圍不同（見物種表說明）']);
+    internal.push(['Word 有、Excel 主表無的物種', wordOnlySpecies.length + ' 種', wordOnlyQty + ' 棵',
+      wordOnlySpecies.length ? 'Word 物種表包含主表以外的樹（如斜坡／W3）' : '✓']);
+  }
+  if (cover.speciesTableSum != null && (cover.speciesRows || []).length) {
+    internal.push(['物種表數量合計', cover.coverTotal != null ? cover.coverTotal : '—', cover.speciesTableSum,
+      cover.coverTotal != null && cover.coverTotal === cover.speciesTableSum ? '✓' : '（見合計）']);
+  }
+
+  const collectWordIds = [];
+  const pushLoc = (tid, wordLoc, kind) => {
+    collectWordIds.push(tid);
+    const t = byId[tid];
+    if (!t) {
+      missingInExcel.push({ tid, kind, location: wordLoc });
+      return;
+    }
+    if (wordLoc && t.Location && !locationsMatch(wordLoc, t.Location)) {
+      locationDiffs.push({ tid, kind, word: wordLoc, excel: t.Location });
+    }
+  };
+
+  (cover.deadRows || []).forEach(row => pushLoc(row.tid, row.location, '死樹表'));
+  (cover.removalRows || []).forEach(row => {
+    pushLoc(row.tid, row.location, '建議移除');
+    const t = byId[row.tid];
+    if (t && !isTreeRemovalMitigation(t.Proposed_Mitigation) && !isRemovedMitigation(t.Proposed_Mitigation)) {
+      removalDiffs.push({
+        tid: row.tid,
+        word: 'Tree removal（建議移除表）',
+        excel: t.Proposed_Mitigation || '(空)'
+      });
+    }
+  });
+  (cover.removedRows || []).forEach(row => {
+    pushLoc(row.tid, row.location, '已移除表');
+    const t = byId[row.tid];
+    if (t && !isRemovedMitigation(t.Proposed_Mitigation)) {
+      removedDiffs.push({
+        tid: row.tid,
+        word: 'Removed（已移除表）',
+        excel: t.Proposed_Mitigation || '(空)'
+      });
+    }
+  });
+  (cover.recommendRows || []).forEach(row => {
+    pushLoc(row.tid, row.location, '額外建議');
+    const t = byId[row.tid];
+    if (!t) return;
+    if (!recommendationsMatch(row.recommendation, t.Proposed_Mitigation)) {
+      recommendDiffs.push({
+        tid: row.tid,
+        word: row.recommendation,
+        excel: t.Proposed_Mitigation || '(空)'
+      });
+    }
+  });
+
+  return {
+    groupDiffs,
+    speciesDiffs,
+    internal,
+    locationDiffs,
+    recommendDiffs,
+    removalDiffs,
+    removedDiffs,
+    missingInExcel,
+    speciesTable,
+    speciesSummary,
+    private: true
+  };
+}
+
 function parseCoverHtml(html, rawText) {
+  if (isPrivateMode()) return parsePrivateCoverHtml(html, rawText);
   const parser = new DOMParser();
   const doc = parser.parseFromString(html || '<div></div>', 'text/html');
   const tables = [...doc.querySelectorAll('table')];
@@ -564,7 +1228,7 @@ function splitRemarkItems(remarks) {
       items.push({ raw: part, text: '', empty: true });
       return;
     }
-    if (t === '-' || t.toUpperCase() === 'NIL') return;
+    if (t === '-' || t.toUpperCase() === 'NIL' || t.toUpperCase() === 'N.A.' || t.toUpperCase() === 'NA') return;
     const text = t.replace(/,+$/g, '').trim();
     if (!text) { items.push({ raw: part, text: '', empty: true }); return; }
     items.push({ raw: part, text, empty: false });
@@ -600,7 +1264,7 @@ function percentileSorted(sorted, p) {
 }
 
 const NAME_SPACE_CHARS = [
-  ['\u00A0', '不換行空格（U+00A0）'],
+  ['\u00A0', '有空格'],
   ['\u200B', '零寬空格（U+200B）'],
   ['\u200C', '零寬不連字（U+200C）'],
   ['\u200D', '零寬連字（U+200D）'],
@@ -624,7 +1288,9 @@ function describeNameSpaceIssues(raw, fieldLabel) {
     const key = where + '|' + label;
     if (seen.has(key)) return;
     seen.add(key);
-    out.push(fieldLabel + ' ' + where + label);
+    // Standing rule: invisible space reported as 「有空格」, not NBSP
+    if (label === '有空格') out.push(fieldLabel + ' 有空格');
+    else out.push(fieldLabel + ' ' + where + label);
   });
   if (/^ /.test(s)) out.push(fieldLabel + ' 開頭有普通空格');
   if (/ $/.test(s)) out.push(fieldLabel + ' 結尾有普通空格');
@@ -685,7 +1351,78 @@ function listAllATrees(trees) {
   });
 }
 
+function validatePrivateExcel(trees) {
+  const issues = [];
+  const heightEntries = [];
+  trees.forEach(t => {
+    const h = parseFloat(t.Height);
+    if (!isNaN(h) && String(t.Height).trim() !== '') heightEntries.push({ tid: t.Tree_No, h });
+  });
+  trees.forEach(t => {
+    const tid = t.Tree_No;
+    const sci = t.Scientific_Name;
+    const remarks = String(t.Remarks || '').toLowerCase();
+    const health = String(t.Health || '').trim();
+    const structure = String(t.Structure || '').trim();
+    const mit = String(t.Proposed_Mitigation || '').trim();
+
+    const h = parseFloat(t.Height);
+    const dbhInfo = parseAggregatedDBH(t.DBH);
+    const dbh = dbhInfo.value;
+    const crown = parseFloat(t.Crown_Spread);
+
+    if (isNaN(h) || String(t.Height).trim() === '') issues.push({ Tree: tid, Type: '數值', Issue: 'Height 不是有效數字', Value: t.Height });
+    if (isNaN(dbh) || String(t.DBH).trim() === '') issues.push({ Tree: tid, Type: '數值', Issue: 'DBH 不是有效數字', Value: t.DBH });
+    if (isNaN(crown) || String(t.Crown_Spread).trim() === '') issues.push({ Tree: tid, Type: '數值', Issue: 'Crown Spread 不是有效數字', Value: t.Crown_Spread });
+
+    describeNameSpaceIssues(t.Scientific_Name_Raw != null ? t.Scientific_Name_Raw : sci, 'Scientific Name').forEach(msg => {
+      issues.push({ Tree: tid, Type: '空格', Issue: msg, Value: t.Scientific_Name_Raw != null ? t.Scientific_Name_Raw : sci, Suggest: '刪除該空格' });
+    });
+    checkSpeciesSpelling(t.Scientific_Name_Raw != null ? t.Scientific_Name_Raw : sci, tid).forEach(x => issues.push(x));
+
+    const isDead = /dead tree/i.test(sci) || remarks.includes('dead tree') || /^dead$/i.test(health) || /^dead$/i.test(structure);
+    if (isDead) {
+      // Private: Health/Structure may be Dead or "-" for removed/dead entries
+      const hOk = /^dead$/i.test(health) || health === '-';
+      const sOk = /^dead$/i.test(structure) || structure === '-';
+      if (!hOk || !sOk) {
+        issues.push({ Tree: tid, Type: '死樹', Issue: 'Dead tree 的 Health/Structure 應為 Dead 或 "-"', Value: health + '/' + structure });
+      }
+    }
+
+    // Clear remarks vs mitigation contradiction examples
+    if (/tree removal|remove/i.test(remarks) && normalizeMitigation(mit) === 'n.a.') {
+      issues.push({ Tree: tid, Type: '矛盾', Issue: 'Remarks 提及 removal 但 Proposed Mitigation 為 N.A.', Value: mit });
+    }
+    if (isRemovedMitigation(mit) && !/removed/i.test(remarks) && !isDead) {
+      // many Removed due to construction work — OK if remarks say removed
+    }
+
+    if (!isNaN(h) && h >= 20) {
+      const others = heightEntries.filter(x => x.tid !== tid).map(x => x.h).sort((a, b) => a - b);
+      const p95 = percentileSorted(others, 0.95);
+      if (!isNaN(p95) && h >= 2 * p95) {
+        const maxOther = others.length ? others[others.length - 1] : 0;
+        issues.push({
+          Tree: tid, Type: '異常',
+          Issue: '樹高 ' + h + 'm，遠高於其他樹（其餘最高 ' + maxOther + 'm）',
+          Value: String(t.Height), Suggest: '核對樹高是否輸入錯誤'
+        });
+      }
+    }
+
+    const parts = splitRemarkItems(t.Remarks).filter(x => !x.empty).map(x => normalizeSpaceCase(x.text));
+    const seen = {};
+    parts.forEach(p => { seen[p] = (seen[p] || 0) + 1; });
+    Object.entries(seen).forEach(([p, n]) => {
+      if (n > 1) issues.push({ Tree: tid, Type: '重複', Issue: 'Remarks 重複「' + p + '」×' + n, Value: t.Remarks });
+    });
+  });
+  return issues;
+}
+
 function validateExcel(trees) {
+  if (isPrivateMode()) return validatePrivateExcel(trees);
   const issues = [];
   const heightEntries = [];
   trees.forEach(t => {
@@ -843,27 +1580,35 @@ function runAdditionalChecks(trees, treePhotos) {
     const g = String(t.Tree_Group || 'N.A.');
     groupCount[g] = (groupCount[g] || 0) + 1;
 
-    const east = parseFloat(t.Easting);
-    const north = parseFloat(t.Northing);
-    if (isNaN(east) || isNaN(north) || !t.Easting || !t.Northing) {
-      issues.push({ Tree: tid, Type: '座標', Issue: '缺少或無效座標', Value: '' });
-    } else {
-      const key = east.toFixed(1) + ',' + north.toFixed(1);
-      if (!coords[key]) coords[key] = [];
-      coords[key].push(tid);
+    if (!isPrivateMode()) {
+      const east = parseFloat(t.Easting);
+      const north = parseFloat(t.Northing);
+      if (isNaN(east) || isNaN(north) || !t.Easting || !t.Northing) {
+        issues.push({ Tree: tid, Type: '座標', Issue: '缺少或無效座標', Value: '' });
+      } else {
+        const key = east.toFixed(1) + ',' + north.toFixed(1);
+        if (!coords[key]) coords[key] = [];
+        coords[key].push(tid);
+      }
     }
 
-    const isDead = sci.toLowerCase() === 'dead tree' || remarks.includes('dead tree');
-    if (isDead && !photoText.includes('dead tree') && !photoText.includes('deadtree')) {
-      issues.push({ Tree: tid, Type: '相片', Issue: '死樹缺少「Dead tree」相片', Value: '' });
+    const isDead = sci.toLowerCase() === 'dead tree' || remarks.includes('dead tree') ||
+      (isPrivateMode() && (/^dead$/i.test(String(t.Health || '')) || /^dead$/i.test(String(t.Structure || ''))));
+    if (isDead && !isRemovedMitigation(t.Proposed_Mitigation) && !photoText.includes('dead tree') && !photoText.includes('deadtree')) {
+      // Only flag missing Dead tree photo when a photo list exists for this tree or any photos loaded
+      if (Object.keys(treePhotos).length && (!isPrivateMode() || (treePhotos[tid] || []).length || Object.prototype.hasOwnProperty.call(treePhotos, tid))) {
+        issues.push({ Tree: tid, Type: '相片', Issue: '死樹缺少「Dead tree」相片', Value: '' });
+      }
     }
   });
 
-  Object.entries(coords).forEach(([key, tids]) => {
-    if (tids.length > 1) {
-      issues.push({ Tree: tids.join(', '), Type: '座標', Issue: '座標非常接近（可能重複）', Value: key });
-    }
-  });
+  if (!isPrivateMode()) {
+    Object.entries(coords).forEach(([key, tids]) => {
+      if (tids.length > 1) {
+        issues.push({ Tree: tids.join(', '), Type: '座標', Issue: '座標非常接近（可能重複）', Value: key });
+      }
+    });
+  }
 
   return { issues, speciesCount, groupCount };
 }
@@ -1015,6 +1760,96 @@ function findDuplicateBasicPhotos(treePhotos) {
   return issues;
 }
 
+
+// ===== v6 review fixes (Private mode only) =====
+// Private spelling: words that are ordinary English (or an accepted singular/plural form) but happen to be
+// 1–2 letters away from a standard defect word. Applied only in Private mode.
+const PRIVATE_SPELLING_OK_WORDS = new Set([
+  'found', 'side', 'previously', 'sprouted', 'climber', 'twig', 'twigs', 'climbers'
+]);
+function filterPrivateSpellingIssues(issues) {
+  const out = [];
+  (issues || []).forEach(i => {
+    if (i.Type !== '英文錯字' || !/^(Remarks |相片名稱)/.test(String(i.Issue || ''))) { out.push(i); return; }
+    const kept = String(i.Issue).split('；').filter(part => {
+      const m = part.match(/「([^」]+)」/);
+      return !(m && PRIVATE_SPELLING_OK_WORDS.has(m[1].toLowerCase()));
+    });
+    if (kept.length) out.push(Object.assign({}, i, { Issue: kept.join('；') }));
+  });
+  return out;
+}
+
+// Private photo view names (not defects): Trunk, Trunk base, Crown, Tag, Whole view (+ suffix variants)
+function isPrivateViewPhotoName(desc) {
+  const pl = normalizeSpaceCase(stripSuffixVariant(String(desc || ''))).replace(/\s+/g, ' ').trim();
+  return /^(tag|trunk|trunk base|whole view|crown)$/.test(pl);
+}
+
+// Remarks items that are not photo subjects: administrative notes, removal history, long narrative sentences,
+// and site / installation descriptions.
+function isPrivateNonPhotoRemark(text) {
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  const low = t.toLowerCase();
+  if (!t) return true;
+  if (/felling application/.test(low)) return true;                       // administrative
+  if (/^(tree )?(was |were )?removed\b/.test(low)) return true;            // removal history
+  if (/removed due to|removal status|removal suggested|tree removal/.test(low)) return true;
+  if (/\b(19|20)\d\d\b/.test(low) && /(report|suggested|withdrawn|typhoon|removed)/.test(low)) return true;
+  if (/structurally stable/.test(low)) return true;
+  // long narrative / history sentence
+  const words = low.split(' ').filter(Boolean).length;
+  if (words >= 12 || (/\.\s+\S/.test(t) && words >= 8)) return true;
+  // site / installation descriptions (not defects)
+  if (/^(tree )?(in|on|at|located|growing)\b.*\b(planter|slope|podium|road|site)\b/.test(low)) return true;
+  if (/^(rope|cobra|cable|stake|staking|bamboo)s? (installed|provided)/.test(low)) return true;
+  if (/^growing (in|adjacent|near)/.test(low)) return true;
+  return false;
+}
+
+function privatePhotoMatchesRemark(photoText, remarkText) {
+  return normalizeSpaceCase(stripSuffixVariant(photoText)) === normalizeSpaceCase(remarkText);
+}
+
+// Re-evaluate private Remarks vs photo mismatches with private rules.
+function refinePrivateMismatches(results, trees, treePhotos) {
+  const byId = {};
+  trees.forEach(t => { byId[t.Tree_No] = t; });
+  const out = [];
+  (results.mismatches || []).forEach(mm => {
+    const t = byId[mm.Tree_No];
+    if (!t) { out.push(mm); return; }
+    const photos = treePhotos[mm.Tree_No] || [];
+    const photoItems = [];
+    photos.forEach(p => {
+      if (isPrivateViewPhotoName(p) || isBasicPhotoName(p)) return;
+      expandPhotoDescItems(p).forEach(part => {
+        if (isPrivateViewPhotoName(part) || isBasicPhotoName(part)) return;
+        photoItems.push(part);
+      });
+    });
+    const remarkItems = splitRemarkItems(t.Remarks).filter(x => !x.empty).map(x => x.text)
+      .filter(x => !isBasicPhotoName(x) && !isPrivateViewPhotoName(x));
+
+    const uncovered = remarkItems.filter(rm => {
+      if (photoItems.some(p => privatePhotoMatchesRemark(p, rm))) return false;
+      // non-photo-subject remark: only relevant if a photo description exists for it (handled above)
+      if (isPrivateNonPhotoRemark(rm)) return false;
+      return true;
+    });
+    const extra = [...new Set(photoItems.filter(p => !remarkItems.some(rm => privatePhotoMatchesRemark(p, rm))))];
+
+    if (uncovered.length || extra.length) {
+      out.push(Object.assign({}, mm, {
+        Uncovered: uncovered.join('; '),
+        Extra: extra.join('; '),
+        Artifacts: ''
+      }));
+    }
+  });
+  results.mismatches = out;
+}
+
 function runChecks(trees, treePhotos) {
   const treeIds = new Set(trees.map(t => t.Tree_No));
   const photoIds = new Set(Object.keys(treePhotos));
@@ -1031,6 +1866,7 @@ function runChecks(trees, treePhotos) {
     const g = String(t.Tree_Group);
     groups[g] = (groups[g] || 0) + 1;
 
+    const hasPhotoListEntry = Object.prototype.hasOwnProperty.call(treePhotos, tid);
     const photos = treePhotos[tid] || [];
     const basics = new Set();
     photos.forEach(p => {
@@ -1045,7 +1881,9 @@ function runChecks(trees, treePhotos) {
       if (pl === 'crown' || pl.startsWith('crown ') || /^crown \(\d+\)$/.test(pl)) basics.add('Crown');
     });
     const missing = ['Tag', 'Whole view', 'Trunk base', 'Crown'].filter(r => !basics.has(r));
-    if (missing.length) {
+    // Private naming usually has bare ID + optional Crown/defect — do NOT require Tag/Whole view/Trunk base/Crown
+    const skipMissingBasic = isPrivateMode();
+    if (missing.length && !skipMissingBasic) {
       const existing = ['Tag', 'Whole view', 'Trunk base', 'Crown'].filter(r => basics.has(r));
       // v4: a "missing" basic that exists only as a suffix variant (Crown_2, Tag (1) ...) is probably a rename, not a missing photo
       const variantOnly = {};
@@ -1135,7 +1973,9 @@ function runChecks(trees, treePhotos) {
       suffixVariants.push({ Tree_No: tid, Items: suf.join('; ') });
     }
 
-    if (uncovered.length || extra.length || remarkArtifacts.length) {
+    // Private: no photo list entry → covered by「Excel 有、相片無」; bare ID still compares defect descs
+    const skipMismatchNoEntry = isPrivateMode() && !hasPhotoListEntry;
+    if (!skipMismatchNoEntry && (uncovered.length || extra.length || remarkArtifacts.length)) {
       mismatches.push({
         Tree_No: tid,
         Species: t.Scientific_Name,
@@ -1148,12 +1988,24 @@ function runChecks(trees, treePhotos) {
     }
   });
 
-  const dead = species['Dead tree'] || 0;
-  const na = groups['N.A.'] || 0;
-  const groupTrees = Object.entries(groups).reduce((s, [k, v]) => k !== 'N.A.' ? s + v : s, 0);
+  let dead = species['Dead tree'] || 0;
+  if (isPrivateMode()) {
+    dead = trees.filter(t => {
+      const rem = String(t.Remarks || '').toLowerCase();
+      return /^dead$/i.test(String(t.Health || '')) || /^dead$/i.test(String(t.Structure || '')) ||
+        rem.includes('dead tree') || String(t.Scientific_Name || '').toLowerCase() === 'dead tree';
+    }).length;
+  }
+  const na = isPrivateMode() ? 0 : (groups['N.A.'] || 0);
+  const groupTrees = isPrivateMode() ? 0 : Object.entries(groups).reduce((s, [k, v]) => k !== 'N.A.' ? s + v : s, 0);
 
-  const onlyExcel = [...treeIds].filter(id => !photoIds.has(id)).sort();
+  let onlyExcel = [...treeIds].filter(id => !photoIds.has(id)).sort();
   const onlyPhotos = [...photoIds].filter(id => !treeIds.has(id)).sort();
+  // Private photo rule: Excel trees with no photos — exclude already Removed from「Excel 有、相片無」when photo list is present
+  if (isPrivateMode() && photoIds.size) {
+    const removedIds = new Set(trees.filter(t => isRemovedMitigation(t.Proposed_Mitigation)).map(t => t.Tree_No));
+    onlyExcel = onlyExcel.filter(id => !removedIds.has(id));
+  }
 
   return {
     total: trees.length,
@@ -1526,8 +2378,69 @@ function qualityIssueSuggestion(i) {
 }
 
 function treeSortKey(tid) {
-  const m = String(tid || '').match(/TG-T(\d+)/);
-  return m ? parseInt(m[1], 10) : Infinity;
+  const s = String(tid || '');
+  let m = s.match(/TG-T(\d+)/i);
+  if (m) return parseInt(m[1], 10);
+  m = s.match(/^W3-A?T(\d+)/i);
+  if (m) return 200000 + parseInt(m[1], 10);
+  m = s.match(/^ST(\d+)/i);
+  if (m) return 300000 + parseInt(m[1], 10);
+  m = s.match(/^T(\d+)/i);
+  if (m) return parseInt(m[1], 10);
+  return Infinity;
+}
+
+// ===== v7: Private-only Poor condition checks + Remarks large/severe summary =====
+function v7CondIsPoor(v) {
+  const n = String(v || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/[.。]+$/, '');
+  return n === 'poor' || n === 'very poor' || n === 'verypoor' || n === 'very-poor';
+}
+function v7IsRemovalOrFell(mit) {
+  const n = normalizeMitigation(mit);
+  return /remov|fell/.test(n);
+}
+function v7NoRecommendation(mit) {
+  const n = normalizeMitigation(mit).replace(/\s/g, '');
+  return n === '' || n === 'n.a.' || n === 'n.a' || n === 'na' || n === 'n/a' || n === '-' || n === '—' || n === '–' || n === 'nil' || n === 'none';
+}
+function runPrivateV7Checks(trees, formPresent) {
+  const issues = [];
+  const listing = [];
+  (trees || []).forEach(t => {
+    const tid = t.Tree_No;
+    const mit = String(t.Proposed_Mitigation || '').trim();
+    const mitShown = mit || '（空白）';
+    if (v7CondIsPoor(t.Structure) && !v7IsRemovalOrFell(mit)) {
+      issues.push({ Tree: tid, Type: '建議措施', Source: 'Excel',
+        Issue: 'Structural Condition 為 ' + String(t.Structure).trim() + '，但 Proposed Mitigation Measure 不是 removal/fell',
+        Value: 'Structure: ' + String(t.Structure).trim() + '；Mitigation: ' + mitShown,
+        Suggest: '核對是否應建議 Tree removal / fell，或核對 Structural Condition' });
+    }
+    if (v7CondIsPoor(t.Health) && v7NoRecommendation(mit)) {
+      issues.push({ Tree: tid, Type: '建議措施', Source: 'Excel',
+        Issue: 'Health Condition 為 ' + String(t.Health).trim() + '，但沒有 Proposed Mitigation Measure',
+        Value: 'Health: ' + String(t.Health).trim() + '；Mitigation: ' + mitShown,
+        Suggest: '補上建議措施，或核對 Health Condition' });
+    }
+    if (formPresent && v7CondIsPoor(t.Form) && v7NoRecommendation(mit)) {
+      issues.push({ Tree: tid, Type: '建議措施', Source: 'Excel',
+        Issue: 'Form 為 ' + String(t.Form).trim() + '，但沒有 Proposed Mitigation Measure',
+        Value: 'Form: ' + String(t.Form).trim() + '；Mitigation: ' + mitShown,
+        Suggest: '補上建議措施，或核對 Form' });
+    }
+    const remarks = String(t.Remarks || '');
+    const words = [];
+    const re = /\b(large|severely|severe)\b/gi;
+    let m;
+    while ((m = re.exec(remarks))) {
+      const w = m[1].toLowerCase();
+      if (!words.includes(w)) words.push(w);
+    }
+    if (words.length) {
+      listing.push({ Tree_No: tid, Health: t.Health, Structure: t.Structure, Mitigation: mit, Remarks: remarks, Matched: words.join(', ') });
+    }
+  });
+  return { issues, listing };
 }
 
 function buildIssueSummary(r) {
@@ -1595,6 +2508,7 @@ function buildIssueSummary(r) {
     }
   });
   [['Table 1', wt.groupDiffs, (r.coverMeta || {}).groupRows], ['Table 2', wt.speciesDiffs, (r.coverMeta || {}).speciesRows]].forEach(([label, diffs, parsed]) => {
+    if (isPrivateMode() && label === 'Table 2') return; // private species scope differs; summarised below
     if (!r.coverText || !(parsed || []).length || !(r.trees || []).length) return;
     (diffs || []).forEach(d => {
       add('Word', 'Word', `Word ${label} vs Excel`, d.map(x => String(x ?? '')).join(' | '), '核對 Word 表格與 Excel', 'word', 6);
@@ -1605,6 +2519,35 @@ function buildIssueSummary(r) {
   if (r.batchInfo && r.batchInfo.mismatch) {
     const bi = r.batchInfo;
     add('—', '兩邊', 'Batch 不一致', `Excel：Batch ${bi.excel || '？'}｜Word：Batch ${bi.word || '？'}｜相片：Batch ${bi.photo || '？'}`, '確認三份檔案是否同一批次', 'batch', 0);
+  }
+
+  if (isPrivateMode() && r.wordCompare && r.wordCompare.private && r.wordCompare.speciesSummary && r.coverText && (r.trees || []).length) {
+    const ss = r.wordCompare.speciesSummary;
+    add('Word', '兩邊', '物種表範圍對比',
+      'Word 物種表合計 ' + (ss.wordTableSum ?? '—') + '（正文 ' + (ss.wordTotal ?? '—') + '）；Excel 主表 ' + ss.excelAll + ' 棵（Removed ' + ss.excelRemoved + '，不含 Removed ' + ss.excelLive + '）。' +
+      'Word 有而主表無的物種 ' + ss.wordOnlySpecies + ' 種／' + ss.wordOnlyQty + ' 棵；逐種差異 ' + ss.diffRows + ' 項（詳見「Word 表格對比」）。' +
+      'Word 物種表範圍大於主表（包括斜坡／W3 等不在主表的樹），逐種數量不能直接當作錯誤。',
+      '確認 Word 物種表涵蓋範圍；如要逐種核對，需包含斜坡／W3 樹的清單', 'word', 6);
+  }
+
+  // Private-only Word vs Excel detail rows (speciesDiffs/internal already covered above)
+  if (isPrivateMode() && r.wordCompare && r.wordCompare.private) {
+    const wc = r.wordCompare;
+    (wc.locationDiffs || []).forEach(d => {
+      add(d.tid, '兩邊', '位置不符', d.kind + '：Word「' + d.word + '」／Excel「' + d.excel + '」', '核對位置（G/F ≡ Ground Level outside HK Electric Centre）', 'word', 5);
+    });
+    (wc.recommendDiffs || []).forEach(d => {
+      add(d.tid, '兩邊', '建議措施不符', 'Word「' + d.word + '」／Excel「' + d.excel + '」', '核對 Proposed Mitigation Measure', 'word', 5);
+    });
+    (wc.removalDiffs || []).forEach(d => {
+      add(d.tid, '兩邊', '建議移除不符', 'Word 列入建議移除，Excel 為「' + d.excel + '」', '核對是否應為 Tree removal', 'word', 5);
+    });
+    (wc.removedDiffs || []).forEach(d => {
+      add(d.tid, '兩邊', '已移除表不符', 'Word 已移除表有此樹，Excel Mitigation 為「' + d.excel + '」', 'Excel 應為 Removed', 'word', 5);
+    });
+    (wc.missingInExcel || []).forEach(d => {
+      add(d.tid, 'Word', 'Word 有、Excel 冇', d.kind + (d.location ? '（' + d.location + '）' : ''), '核對主表是否應加入此樹號（或屬其他範圍）', 'word', 5);
+    });
   }
 
   // Merge identical tree+type+problem rows
@@ -1623,8 +2566,8 @@ function buildIssueSummary(r) {
 
   const rank = (row) => {
     if (row.Origin === 'batch') return 0;
-    if (row.Tree === 'Word') return 2;
-    if (!/TG-T\d+/.test(row.Tree)) return 3;
+    if (row.Tree === 'Word' || row.Tree === '—') return 2;
+    if (!/^(TG-T\d+|T\d+|W3-T\d+|W3-AT\d+|ST\d+)/i.test(row.Tree)) return 3;
     return 1;
   };
   merged.sort((a, b) => (rank(a) - rank(b)) || (treeSortKey(a.Tree) - treeSortKey(b.Tree)) ||
@@ -1633,6 +2576,7 @@ function buildIssueSummary(r) {
 }
 
 function compareWordTables(r) {
+  if (isPrivateMode()) return comparePrivateWord(r);
   const cover = r.coverMeta || {};
   const groupDiffs = [];
   const speciesDiffs = [];
@@ -1815,6 +2759,7 @@ function renderResults(r) {
   const newOk = expectedNew == null ? 'ok' : (r.na === expectedNew ? 'ok' : 'issue');
   const batchMismatch = r.batchInfo && r.batchInfo.mismatch;
   const items = [
+    ['模式', r.surveyMode === 'private' ? 'Private' : 'Construction', 'ok'],
     ['總樹數', r.total, 'ok'],
     ['死樹', r.dead, 'ok'],
     ['Group Trees', r.groupTrees, groupOk],
@@ -1858,6 +2803,9 @@ function renderResults(r) {
 
   if ((r.onlyExcel || []).length) {
     crossHtml += '<h4>Excel 有但相片清單沒有的樹號 (' + r.onlyExcel.length + ')</h4>';
+    if (r.surveyMode === 'private') {
+      crossHtml += '<p class="small">Private 規則：已 Removed 唔計缺相；bare「T13.JPG」計有相但無缺陷描述；唔強制 Tag／Whole view／Trunk base／Crown。</p>';
+    }
     crossHtml += '<p style="font-family:monospace;font-size:0.85rem;word-break:break-all;">' + escapeHtml(r.onlyExcel.join(', ')) + '</p>';
   }
   if ((r.onlyPhotos || []).length) {
@@ -1904,8 +2852,6 @@ function renderResults(r) {
   // ===== Word tables tab =====
   const wt = compareWordTables(r);
   let wordHtml = '<h3 style="margin-top:0;">Word 表格逐行對比</h3>';
-  wordHtml += '<h4>Word 內部一致性</h4>' + makeTable(['檢查', '正文/期望', '計算', '狀態'], wt.internal);
-  wordHtml += '<h4>Table 1 — TG Group vs Excel</h4>';
   const nGroupRows = (cover.groupRows || []).length;
   const nSpeciesRows = (cover.speciesRows || []).length;
   const hasWordDoc = !!r.coverText;
@@ -1913,17 +2859,50 @@ function renderResults(r) {
     if (!hasWordDoc) return '<p>未提供 Word Cover。</p>';
     if (!parsedRows) return '<p>未能解析 Word 表格（' + label + ' 讀到 0 行）。</p>';
     if (!(r.trees || []).length) return '<p>未提供 Excel，未能與 Excel 比較（已解析 Word ' + label + ' ' + parsedRows + ' 行）。</p>';
-    if (diffs.length) {
+    if ((diffs || []).length) {
       return '<p><strong style="color:#d93025;">✗ 有差異</strong>（已解析 Word ' + label + ' ' + parsedRows + ' 行，' + diffs.length + ' 項差異）</p>' + tableHtml;
     }
     return '<p><strong style="color:#188038;">✓ 一致</strong>（已解析 Word ' + label + ' ' + parsedRows + ' 行，全部與 Excel 相符）</p>';
   };
-  wordHtml += tableStatusHtml(nGroupRows, wt.groupDiffs, 'Table 1',
-    makeTable(['TG Group', 'Excel', 'Word', 'Word 原文', '備註'], wt.groupDiffs));
-  wordHtml += '<h4>Table 2 — 物種 vs Excel</h4>';
-  wordHtml += tableStatusHtml(nSpeciesRows, wt.speciesDiffs, 'Table 2',
-    makeTable(['Scientific Name', 'Word 中文', 'Excel 數量', 'Word 數量', '備註'], wt.speciesDiffs));
-  // v4: Word 正文用字
+  if (r.surveyMode === 'private' || cover.mode === 'private') {
+    wordHtml += '<p class="small">模式：Private（物種表／建議移除／已移除／額外建議／位置）</p>';
+    wordHtml += '<h4>總數／內部</h4>' + makeTable(['檢查', 'Word/期望', 'Excel/計算', '狀態'], wt.internal || []);
+    wordHtml += '<h4>物種表 vs Excel</h4>';
+    if (wt.speciesSummary) {
+      const ss = wt.speciesSummary;
+      wordHtml += '<p class="small">比較範圍：Word 物種表（合計 ' + (ss.wordTableSum ?? '—') + '）對 Excel 主表「Hongkong Electri Centre」。' +
+        'Excel 主表共 ' + ss.excelAll + ' 棵，其中 Proposed Mitigation = Removed 有 ' + ss.excelRemoved + ' 棵，不含 Removed 有 ' + ss.excelLive + ' 棵。' +
+        'Word 有而主表完全冇的物種：' + ss.wordOnlySpecies + ' 種／' + ss.wordOnlyQty + ' 棵。' +
+        'Word 物種表包括斜坡／W3 等不在主表的樹，而且 Word 標題寫 October 2025，所以逐種數量差異多數反映範圍不同，不一定是錯誤。' +
+        '「Excel 不含 Removed」一欄用來判斷差異是否只因已移除樹木。</p>';
+    }
+    wordHtml += (wt.speciesTable && wt.speciesTable.length)
+      ? makeTable(['Scientific Name', 'Word 中文', 'Word 數量', 'Excel 全部', 'Excel 不含 Removed', 'Excel全部 − Word', '備註'], wt.speciesTable)
+      : '<p>未能解析 Word 物種表。</p>';
+    wordHtml += '<h4>位置不符 (' + ((wt.locationDiffs || []).length) + ')</h4>';
+    wordHtml += makeTable(['Tree No.', '來源表', 'Word', 'Excel'],
+      (wt.locationDiffs || []).map(d => [d.tid, d.kind, d.word, d.excel]));
+    wordHtml += '<h4>建議措施不符 (' + ((wt.recommendDiffs || []).length) + ')</h4>';
+    wordHtml += makeTable(['Tree No.', 'Word 建議', 'Excel Mitigation'],
+      (wt.recommendDiffs || []).map(d => [d.tid, d.word, d.excel]));
+    wordHtml += '<h4>建議移除表 vs Excel (' + ((wt.removalDiffs || []).length) + ')</h4>';
+    wordHtml += makeTable(['Tree No.', 'Word', 'Excel'],
+      (wt.removalDiffs || []).map(d => [d.tid, d.word, d.excel]));
+    wordHtml += '<h4>已移除表 vs Excel（只查 Word 表內樹號）(' + ((wt.removedDiffs || []).length) + ')</h4>';
+    wordHtml += makeTable(['Tree No.', 'Word', 'Excel'],
+      (wt.removedDiffs || []).map(d => [d.tid, d.word, d.excel]));
+    wordHtml += '<h4>Word 有、Excel 冇 (' + ((wt.missingInExcel || []).length) + ')</h4>';
+    wordHtml += makeTable(['Tree No.', '來源表', 'Location'],
+      (wt.missingInExcel || []).map(d => [d.tid, d.kind, d.location || '']));
+  } else {
+    wordHtml += '<h4>Word 內部一致性</h4>' + makeTable(['檢查', '正文/期望', '計算', '狀態'], wt.internal);
+    wordHtml += '<h4>Table 1 — TG Group vs Excel</h4>';
+    wordHtml += tableStatusHtml(nGroupRows, wt.groupDiffs, 'Table 1',
+      makeTable(['TG Group', 'Excel', 'Word', 'Word 原文', '備註'], wt.groupDiffs));
+    wordHtml += '<h4>Table 2 — 物種 vs Excel</h4>';
+    wordHtml += tableStatusHtml(nSpeciesRows, wt.speciesDiffs, 'Table 2',
+      makeTable(['Scientific Name', 'Word 中文', 'Excel 數量', 'Word 數量', '備註'], wt.speciesDiffs));
+  }
   const prose = r.wordProse || [];
   wordHtml += '<h4>正文用字（Word 正文文法／標點／內容）(' + prose.length + ')</h4>';
   wordHtml += prose.length
@@ -1952,6 +2931,36 @@ function renderResults(r) {
         : '<p>沒有 Form / Health / Structure 全部為 A 的樹</p>');
     host.appendChild(block);
   }
+  // v7: Private summary — Poor condition checks + Remarks containing large / severe / severely
+  if (r.surveyMode === 'private') {
+    const host7 = document.getElementById('tab-quality');
+    const old7 = document.getElementById('privateV7Block');
+    if (old7) old7.remove();
+    const b7 = document.createElement('div');
+    b7.id = 'privateV7Block';
+    b7.style.marginTop = '28px';
+    const v7i = r.privateV7Issues || [];
+    const ls = r.largeSevereList || [];
+    const struct = v7i.filter(i => /Structural/.test(i.Issue));
+    const health = v7i.filter(i => /Health/.test(i.Issue));
+    const form = v7i.filter(i => /^Form/.test(i.Issue));
+    const issueTable = arr => makeTable(['Tree No.', '問題', '數值', '建議'], arr.map(i => [i.Tree, i.Issue, i.Value || '', i.Suggest || '']));
+    let h = '<h3 id="privateV7Title">Private v8 檢查：Poor 條件與建議措施；Remarks 含 large / severe（摘要）</h3>';
+    h += '<h4>Structural Condition 為 Poor / Very poor，但建議不是 removal / fell (' + struct.length + ')</h4>' +
+      (struct.length ? issueTable(struct) : '<p>沒有發現</p>');
+    h += '<h4>Health Condition 為 Poor / Very poor，但沒有建議措施 (' + health.length + ')</h4>' +
+      (health.length ? issueTable(health) : '<p>沒有發現</p>');
+    h += '<h4>Form 為 Poor / Very poor，但沒有建議措施' + (r.privateFormPresent ? ' (' + form.length + ')' : '') + '</h4>' +
+      (r.privateFormPresent ? (form.length ? issueTable(form) : '<p>沒有發現</p>')
+        : '<p class="small">Excel 沒有 Form 欄，未檢查 Form（不會自行推斷 Form 值）。</p>');
+    h += '<p class="small">以上 Poor 條件檢查如有發現，會一併列入「問題總表」及下載 Excel。</p>';
+    h += '<h4>Remarks 含 large / severe / severely（只列出摘要，唔當錯誤）(' + ls.length + ')</h4>' +
+      '<p class="small">包括已 Removed 的樹；按完整單字比對，不分大小寫。</p>' +
+      (ls.length ? makeTable(['Tree No.', 'Health', 'Structure', 'Proposed Mitigation Measure', 'Remarks', '配對字'],
+        ls.map(x => [x.Tree_No, x.Health, x.Structure, x.Mitigation, x.Remarks, x.Matched])) : '<p>沒有 Remarks 含 large / severe / severely 的樹</p>');
+    b7.innerHTML = h;
+    host7.appendChild(b7);
+  }
 
   // ===== Mismatches =====
   document.getElementById('tab-mismatches').innerHTML = (r.mismatches && r.mismatches.length)
@@ -1979,13 +2988,24 @@ function renderResults(r) {
   document.getElementById('tab-photoissues').innerHTML = photoIssueHtml;
 
   // ===== Missing basic =====
-  document.getElementById('tab-missing').innerHTML = r.missingBasic.length
-    ? '<h3 style="margin-top:0;">缺少基本相片 (' + r.missingBasic.length + ' 棵)</h3>' +
-      makeTable(
-        ['Tree No.', '缺少項目', '已有相片', '相片數量'],
-        r.missingBasic.map(m => [m.Tree_No, m.MissingDisplay || m.Missing, m.Existing || '-', m.Photo_Count])
-      )
-    : '<p>所有樹都有基本相片（Tag / Whole view / Trunk base / Crown）</p>';
+  if (r.surveyMode === 'private') {
+    document.getElementById('tab-missing').innerHTML =
+      '<h3 style="margin-top:0;">缺少基本相片</h3>' +
+      '<p class="small">Private 規則：唔強制 Tag／Whole view／Trunk base／Crown（私人場地相片多數係 bare 樹號或 Crown／缺陷名）。' +
+      '缺相只喺「Excel 有、相片無」反映（已 Removed 嘅樹除外）。</p>' +
+      (r.missingBasic.length
+        ? makeTable(['Tree No.', '缺少項目', '已有相片', '相片數量'],
+            r.missingBasic.map(m => [m.Tree_No, m.MissingDisplay || m.Missing, m.Existing || '-', m.Photo_Count]))
+        : '<p>Private 模式未套用 construction 基本相檢查。</p>');
+  } else {
+    document.getElementById('tab-missing').innerHTML = r.missingBasic.length
+      ? '<h3 style="margin-top:0;">缺少基本相片 (' + r.missingBasic.length + ' 棵)</h3>' +
+        makeTable(
+          ['Tree No.', '缺少項目', '已有相片', '相片數量'],
+          r.missingBasic.map(m => [m.Tree_No, m.MissingDisplay || m.Missing, m.Existing || '-', m.Photo_Count])
+        )
+      : '<p>所有樹都有基本相片（Tag / Whole view / Trunk base / Crown）</p>';
+  }
 
   document.getElementById('tab-species').innerHTML =
     '<h3 style="margin-top:0;">物種統計 (' + (r.species?.length || 0) + ' 種)</h3>' +
@@ -2022,6 +3042,8 @@ function renderResults(r) {
 
 runBtn.onclick = async () => {
   statusEl.textContent = '讀取中...';
+  forcedSurveyMode = null;
+  modeAutoSelected = false;
   runBtn.disabled = true;
   try {
     const excelFile = excelInput.files[0];
@@ -2055,18 +3077,30 @@ runBtn.onclick = async () => {
 
     let trees = [];
     let excelBatch = null;
+    let privateFormPresent = false;
+    forcedSurveyMode = null;
+    modeAutoSelected = false;
     if (hasExcel) {
       const excelData = await excelFile.arrayBuffer();
       const workbook = XLSX.read(excelData, { type: 'array' });
-      // Prefer sheet named like Initial Tree Schedule
-      let sheetName = workbook.SheetNames[0];
-      const preferred = workbook.SheetNames.find(n => /initial|tree schedule|assessment/i.test(n));
-      if (preferred) sheetName = preferred;
+      const sheetName = selectTreeScheduleSheet(workbook) || workbook.SheetNames[0];
       const sheet = workbook.Sheets[sheetName];
       const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+      const detected = detectModeFromRows(rows);
+      // Default Construction still loads private-style tree numbers by switching to Private parsing.
+      if (detected === 'private' && getSelectedSurveyMode() === 'construction') {
+        forcedSurveyMode = 'private';
+        modeAutoSelected = true;
+      }
       const parsed = parseExcelWorkbook(rows);
       trees = parsed.trees;
       excelBatch = parsed.excelBatch;
+      privateFormPresent = isPrivateMode() ? !!parsed.formPresent : false;
+      if (typeof window !== 'undefined') {
+        window.__lastSheetName = sheetName;
+        window.__lastDetectedMode = detected;
+        window.__modeAutoSelected = modeAutoSelected;
+      }
     }
 
     let treePhotos = {};
@@ -2075,6 +3109,9 @@ runBtn.onclick = async () => {
       const parsed = parsePhotoList(photoText);
       treePhotos = parsed.treePhotos;
       nonPhotoEntries = parsed.nonPhotoEntries;
+    }
+    if (isPrivateMode() && trees.length && Object.keys(treePhotos).length) {
+      treePhotos = remapPrivatePhotoIds(treePhotos, trees);
     }
 
     const photoBatch = detectBatchFromPhotoPaths(photoText || '');
@@ -2090,7 +3127,8 @@ runBtn.onclick = async () => {
     };
 
     const qualityIssues = trees.length ? validateExcel(trees) : [];
-    const defectNameIssues = checkStandardNamesBothSides(trees, treePhotos);
+    let defectNameIssues = checkStandardNamesBothSides(trees, treePhotos);
+    if (isPrivateMode()) defectNameIssues = filterPrivateSpellingIssues(defectNameIssues);
     const extra = trees.length ? runAdditionalChecks(trees, treePhotos) : { issues: [], speciesCount: {}, groupCount: {} };
     const duplicateBasics = findDuplicateBasicPhotos(treePhotos);
     const wordingIssues = findWordingConsistencyIssues(trees, treePhotos);
@@ -2113,6 +3151,7 @@ runBtn.onclick = async () => {
     }
 
     const results = runChecks(trees, treePhotos);
+    if (isPrivateMode()) refinePrivateMismatches(results, trees, treePhotos);
     results.qualityIssues = qualityIssues.concat(defectNameIssues).concat(extra.issues).concat(duplicateBasics).concat(wordingIssues);
     results.duplicateBasics = duplicateBasics;
     results.speciesCount = extra.speciesCount;
@@ -2124,14 +3163,34 @@ runBtn.onclick = async () => {
     results.treePhotos = treePhotos;
     results.nonPhotoEntries = nonPhotoEntries;
     results.batchInfo = batchInfo;
-    results.wordProse = checkWordProse(coverText, trees);
+    results.wordProse = isPrivateMode()
+      ? [].concat(coverMeta.dateIssues || [], coverMeta.speciesSpellIssues || [])
+      : checkWordProse(coverText, trees);
     results.wordCompare = compareWordTables(results);
-    results.allATrees = trees.length ? listAllATrees(trees) : [];
+    results.surveyMode = getSurveyMode();
+    results.modeAutoSelected = modeAutoSelected;
+    results.selectedSheetName = (typeof window !== 'undefined' && window.__lastSheetName) ? window.__lastSheetName : null;
+    results.allATrees = (!isPrivateMode() && trees.length) ? listAllATrees(trees) : [];
+    // v7 Private-only checks
+    results.privateFormPresent = privateFormPresent;
+    results.privateV7Issues = [];
+    results.largeSevereList = [];
+    if (isPrivateMode() && trees.length) {
+      const v7 = runPrivateV7Checks(trees, privateFormPresent);
+      results.privateV7Issues = v7.issues;
+      results.largeSevereList = v7.listing;
+      results.qualityIssues = results.qualityIssues.concat(v7.issues);
+    }
     results.issueSummary = buildIssueSummary(results);
 
     lastResults = results;
+    window.lastResults = results;
     renderResults(results);
+    const modeLabel = isPrivateMode()
+      ? (modeAutoSelected ? '［Private｜自動］' : '［Private］')
+      : '［Construction］';
     statusEl.textContent = `檢查完成` +
+      modeLabel +
       (trees.length ? `：${trees.length} 棵樹` : '') +
       (Object.keys(treePhotos).length ? `，${Object.keys(treePhotos).length} 組相片` : '') +
       (coverText ? '，已讀取 Cover' : '') +
@@ -2217,6 +3276,24 @@ document.getElementById('downloadBtn').onclick = () => {
   if (r.wordProse && r.wordProse.length) {
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['位置', '類型', '原文', '問題', '建議改法'],
       ...r.wordProse.map(w => [w.Section || '', w.Type, w.Quote, w.Problem, w.Suggest])]), 'Word 正文用字');
+  }
+  if (r.surveyMode === 'private') {
+    const v7i = r.privateV7Issues || [];
+    const formNote = r.privateFormPresent ? 'Excel 有 Form 欄' : 'Excel 沒有 Form 欄，未檢查 Form';
+    const pc = [['檢查', '發現數量', '說明'],
+      ['Structural Condition Poor/Very poor，但建議不是 removal/fell', v7i.filter(i => /Structural/.test(i.Issue)).length, ''],
+      ['Health Condition Poor/Very poor，但沒有建議措施', v7i.filter(i => /Health/.test(i.Issue)).length, ''],
+      ['Form Poor/Very poor，但沒有建議措施', r.privateFormPresent ? v7i.filter(i => /^Form/.test(i.Issue)).length : '—', formNote]];
+    if (v7i.length) pc.push([], ['Tree No.', '問題', '數值', '建議'], ...v7i.map(i => [i.Tree, i.Issue, i.Value || '', i.Suggest || '']));
+    const wsP = XLSX.utils.aoa_to_sheet(pc);
+    wsP['!cols'] = [{ wch: 50 }, { wch: 60 }, { wch: 50 }, { wch: 40 }];
+    XLSX.utils.book_append_sheet(wb, wsP, 'Private Poor條件檢查');
+    const ls = r.largeSevereList || [];
+    const wsL = XLSX.utils.aoa_to_sheet([['Remarks 含 large / severe / severely（只列出摘要，唔當錯誤）'],
+      ['Tree No.', 'Health', 'Structure', 'Proposed Mitigation Measure', 'Remarks', '配對字'],
+      ...ls.map(x => [x.Tree_No, x.Health, x.Structure, x.Mitigation, x.Remarks, x.Matched])]);
+    wsL['!cols'] = [{ wch: 12 }, { wch: 10 }, { wch: 10 }, { wch: 26 }, { wch: 90 }, { wch: 14 }];
+    XLSX.utils.book_append_sheet(wb, wsL, 'Remarks large-severe');
   }
   if (r.allATrees && r.allATrees.length) {
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([
