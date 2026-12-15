@@ -2,7 +2,7 @@
 <html lang="zh-HK">
 <head>
 <meta charset="UTF-8">
-<title>Tree Survey Data Checker v12</title>
+<title>Tree Survey Data Checker v13</title>
 <style>
   :root { --bg: #f5f7fa; --card: #fff; --primary: #1a73e8; --danger: #d93025; --ok: #188038; }
   * { box-sizing: border-box; }
@@ -50,7 +50,7 @@
 </head>
 <body>
 <div class="container">
-  <h1>Tree Survey Data Checker <span class="small">v12</span></h1>
+  <h1>Tree Survey Data Checker <span class="small">v13</span></h1>
   <div class="subtitle">檢查 Tree Assessment Schedule、Cover Report 與相片檔名一致性（HTML 版，無需安裝）</div>
 
   <div class="card" id="modeCard" style="padding:14px 20px;">
@@ -86,6 +86,11 @@
           <span class="small">或上傳文字檔</span>
         </div>
       </div>
+    </div>
+    <div style="margin-top:12px;">
+      <label for="specialTreeIds">特別樹木編號（可選） / Special tree numbers or prefixes (optional)</label>
+      <input type="text" id="specialTreeIds" placeholder="例如 A11, B25, C08 或前綴 A, B, C；其他特別編號如 XY-01、P/12" style="width:100%; padding:8px; border:1px solid #dadce0; border-radius:8px; font-size:0.9rem;">
+      <span class="small" id="specialTreeIdsHint">留空即可：常用編號會自動辨認，包括 TG-T、T-、T、AT、TG、TG-、W3、ST、SQ-/TQ-/EQ-/QC-，以及 A11、B25、C08 這類「一個字母＋數字」。如有其他特別編號，可輸入完整編號或前綴（字母／數字，可含 - _ /），用逗號、空格或換行分隔；只輸入前綴時，會辨認該前綴後面直接接數字的編號。</span>
     </div>
     <button id="runBtn">開始檢查</button>
     <button id="downloadBtn" class="download-btn" style="display:none;">下載檢查報告 (Excel)</button>
@@ -145,6 +150,7 @@ const BASIC_SUFFIX_VARIANT_RE = /^(tag|trunk base|whole view|crown)([_\s-]*\d+|\
 const BASIC_LABELS = { 'tag': 'Tag', 'trunk base': 'Trunk base', 'whole view': 'Whole view', 'crown': 'Crown' };
 
 let forcedSurveyMode = null; // set during a run when workbook IDs require Private parsing
+let v13LayoutDecision = null;
 let modeAutoSelected = false;
 function getSelectedSurveyMode() {
   const el = document.querySelector('input[name="surveyMode"]:checked');
@@ -176,6 +182,98 @@ const PRIVATE_PHOTO_ID_SRC = 'T\\d+|W3-T\\d+[A-Z]?|W3-AT\\d+|ST\\d+|(?:SQ|TQ|EQ|
 // v10: schemes that are read with the Construction schedule layout (missing basic photos etc. still checked)
 const V10_CONSTRUCTION_STYLE_ID_RE = new RegExp('^(?:' + V10_EXTRA_ID_SRC + ')$', 'i');
 const V10_LEGACY_PRIVATE_ID_RE = /^(T\d+|W3-T\d+[A-Z]?|W3-AT\d+|ST\d+|(?:SQ|TQ|EQ|QC)-\d+[A-Z]?)$/i;
+
+// ===== v13: single Latin letter + digits (A11, B25, C08, T021, optional trailing letter A11A), plus optional user-entered special numbers / prefixes =====
+const V13_LETTER_ID_RE = /^[A-Za-z]\d+[A-Za-z]?$/;
+const V13_LETTER_ID_SRC = '[A-Za-z]\\d+[A-Za-z]?';
+let v13SpecialEntries = []; // [{raw, prefix:boolean, re:RegExp}]
+function v13EscapeRe(x) { return String(x).replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&'); }
+function v13ParseSpecialInput(text) {
+  const out = [];
+  String(text || '').split(/[,，、;；\s]+/).map(x => x.trim()).filter(Boolean).forEach(tok => {
+    if (out.some(e => e.raw.toLowerCase() === tok.toLowerCase())) return;
+    const isPrefix = !/\d/.test(tok);
+    // prefix: followed directly by digits (optional trailing letter); full ID: exact, optional trailing letter suffix
+    const src = isPrefix ? v13EscapeRe(tok) + (isPrefix && /[-_\/.]$/.test(tok) ? '' : '[-_]?') + '\\d+[A-Za-z]?' : v13EscapeRe(tok) + '[A-Za-z]?', slashSrc = isPrefix ? v13EscapeRe(tok) + (isPrefix && /[-_\/.]$/.test(tok) ? '' : '[-_/]?') + '\\d+[A-Za-z]?' : v13EscapeRe(tok) + '[A-Za-z]?';
+    out.push({ raw: tok, prefix: isPrefix, re: new RegExp('^' + slashSrc + '$', 'i'), src });
+  });
+  return out;
+}
+function v13ReadSpecialInput() {
+  const el = document.getElementById('specialTreeIds');
+  v13SpecialEntries = v13ParseSpecialInput(el ? el.value : '');
+}
+function isV13SpecialId(s) {
+  const t = String(s || '').trim();
+  return !!t && v13SpecialEntries.some(e => e.re.test(t));
+}
+function isV13LetterId(s) { return V13_LETTER_ID_RE.test(String(s || '').trim()); }
+function v13PhotoIdSrc() {
+  let src = PRIVATE_PHOTO_ID_SRC + '|' + V13_LETTER_ID_SRC;
+  // a '/' inside a photo file name cannot be matched because paths are split on '/'; such Excel IDs are still read
+  v13SpecialEntries.forEach(e => { if (!e.raw.includes('/') && !e.src.includes('/')) src += '|' + e.src; });
+  return src;
+}
+function isPrivateTreeIdV13(s) {
+  const t = String(s || '').trim();
+  return PRIVATE_TREE_ID_RE.test(t) || isV13LetterId(t) || isV13SpecialId(t);
+}
+function isConstructionTreeIdV13(tid) {
+  const t = String(tid || '').trim();
+  return t.startsWith('TG-T') || V10_CONSTRUCTION_STYLE_ID_RE.test(t) || isV13LetterId(t) || isV13SpecialId(t);
+}
+// Layout of the selected sheet: construction schedule (Amenity / Suitability / Conservation / Easting ...) vs private inventory (Recommendations / Triage / Venue / Location ...)
+function v13LayoutOfRows(rows) {
+  const blob = rows.slice(0, 15).flat().map(x => String(x || '').toLowerCase().replace(/\s+/g, ' ')).join('|');
+  let c = 0, p = 0;
+  if (/amenity/.test(blob)) c++;
+  if (/suitability/.test(blob)) c++;
+  if (/conservation/.test(blob)) c++;
+  if (/easting|northing/.test(blob)) c++;
+  if (/drawing\s*no|initial tree survey|tprp/.test(blob)) c++;
+  if (/recommend/.test(blob)) p++;
+  if (/triage/.test(blob)) p++;
+  if (/new\s*no/.test(blob)) p++;
+  if (/\blocation\b/.test(blob)) p++;
+  if (/venue/.test(blob)) p++;
+  if (/proposed mitigation/.test(blob)) p++;
+  if (c >= 2 && c > p) return 'construction';
+  if (p >= 1 && c < 2) return 'private';
+  return null;
+}
+const V13_NONLETTER_LEGACY_PRIVATE_RE = /^(W3-T\d+[A-Z]?|W3-AT\d+|ST\d+|(?:SQ|TQ|EQ|QC)-\d+[A-Z]?)$/i;
+// Count IDs that only v13 recognises (single-letter IDs other than T#, and user special IDs), plus legacy private non-letter IDs
+function v13CountNewIds(rows) {
+  let letter = 0, special = 0, nonLetterLegacy = 0, tnum = 0;
+  const limit = Math.min(rows.length, 500);
+  for (let i = 0; i < limit; i++) {
+    const row = rows[i] || [];
+    for (let c = 0; c < Math.min(row.length, 12); c++) {
+      const cell = String(row[c] || '').trim();
+      if (!cell) continue;
+      if (V13_NONLETTER_LEGACY_PRIVATE_RE.test(cell)) { nonLetterLegacy++; continue; }
+      if (/^T\d+[A-Za-z]?$/i.test(cell)) { tnum++; }
+      const known = CONSTRUCTION_TREE_ID_RE.test(cell) || PRIVATE_TREE_ID_RE.test(cell);
+      if (!known && isV13LetterId(cell)) letter++;
+      else if (!known && isV13SpecialId(cell)) special++;
+    }
+  }
+  return { letter, special, nonLetterLegacy, tnum };
+}
+// Align photo tree keys with Excel tree keys when they differ only by letter case (e.g. photo a11_Crown.jpg vs Excel A11)
+function v13AlignPhotoIdCase(treePhotos, trees) {
+  if (!treePhotos || !trees || !trees.length) return treePhotos;
+  const byUpper = {};
+  trees.forEach(t => { const k = String(t.Tree_No || '').toUpperCase(); if (!(k in byUpper)) byUpper[k] = t.Tree_No; });
+  const out = {};
+  Object.entries(treePhotos).forEach(([tid, photos]) => {
+    const key = Object.prototype.hasOwnProperty.call(byUpper, String(tid).toUpperCase()) && !trees.some(t => t.Tree_No === tid)
+      ? byUpper[String(tid).toUpperCase()] : tid;
+    if (!out[key]) out[key] = [];
+    out[key].push(...photos);
+  });
+  return out;
+}
 function countTreeIdsInRows(rows) {
   let tg = 0, priv = 0, extra = 0, legacy = 0;
   const limit = Math.min(rows.length, 500);
@@ -522,8 +620,8 @@ function parsePhotoList(photoText) {
     // Construction: TG-T####_desc.ext
     // Private: T# / W3-T# / W3-AT# / ST# / SQ-# / TQ-# / EQ-# / QC-#_desc.ext  OR bare ID.JPG (tree photo, no defect desc)
     if (isPrivateMode()) {
-      const mDesc = fn.match(new RegExp('^(TG-T\\d+|' + PRIVATE_PHOTO_ID_SRC + ')_(.+?)\\s*\\.(jpg|jpeg|png|gif|bmp|webp|tif|tiff)$', 'i'));
-      const mBare = fn.match(new RegExp('^(TG-T\\d+|' + PRIVATE_PHOTO_ID_SRC + ')\\s*\\.(jpg|jpeg|png|gif|bmp|webp|tif|tiff)$', 'i'));
+      const mDesc = fn.match(new RegExp('^(TG-T\\d+|' + v13PhotoIdSrc() + ')_(.+?)\\s*\\.(jpg|jpeg|png|gif|bmp|webp|tif|tiff)$', 'i'));
+      const mBare = fn.match(new RegExp('^(TG-T\\d+|' + v13PhotoIdSrc() + ')\\s*\\.(jpg|jpeg|png|gif|bmp|webp|tif|tiff)$', 'i'));
       if (mDesc) {
         const tid = mDesc[1].replace(/\s*\(\*\)$/, '').trim();
         const desc = mDesc[2].replace(/\s+/g, ' ').trim();
@@ -540,7 +638,7 @@ function parsePhotoList(photoText) {
     } else {
       // v10: TG-T####_desc (unchanged) plus bare TG-T####.ext, and T- / T / AT / TG / TG- / W3- / ST / SQ- / TQ- / EQ- / QC- (desc or bare)
       const m = fn.match(/^(TG-T\d+)_(.+?)\s*\.(jpg|jpeg|png|gif|bmp|webp|tif|tiff)$/i);
-      const mX = m ? null : fn.match(new RegExp('^(TG-T\\d+|' + PRIVATE_PHOTO_ID_SRC + ')(?:_(.+?))?\\s*\\.(jpg|jpeg|png|gif|bmp|webp|tif|tiff)$', 'i'));
+      const mX = m ? null : fn.match(new RegExp('^(TG-T\\d+|' + v13PhotoIdSrc() + ')(?:_(.+?))?\\s*\\.(jpg|jpeg|png|gif|bmp|webp|tif|tiff)$', 'i'));
       if (!m && mX) {
         const tid = mX[1].replace(/\s*\(\*\)$/, '').trim();
         if (!treePhotos[tid]) treePhotos[tid] = [];
@@ -569,7 +667,7 @@ function remapPrivatePhotoIds(treePhotos, trees) {
   (trees || []).forEach(t => {
     const ext = String(t.Ext_No || '').trim();
     if (!ext || ext === t.Tree_No) return;
-    if (!PRIVATE_TREE_ID_RE.test(ext)) return;
+    if (!isPrivateTreeIdV13(ext)) return;
     aliasToNew[ext] = t.Tree_No;
     aliasToNew[ext.toUpperCase()] = t.Tree_No;
     aliasToNew[ext.toLowerCase()] = t.Tree_No;
@@ -603,7 +701,7 @@ function parsePrivateExcelWorkbook(rows) {
     treeCol = newNoCol;
     for (let i = 0; i < rows.length; i++) {
       const cell = String((rows[i] || [])[newNoCol] || '').trim();
-      if (PRIVATE_TREE_ID_RE.test(cell)) {
+      if (isPrivateTreeIdV13(cell)) {
         dataStart = i;
         break;
       }
@@ -616,7 +714,7 @@ function parsePrivateExcelWorkbook(rows) {
         // Prefer not to treat Ext. No. as the primary tree column when New No. header exists
         if (extNoCol >= 0 && c === extNoCol && newNoCol >= 0) continue;
         const cell = String(rows[i][c] || '').trim();
-        if (PRIVATE_TREE_ID_RE.test(cell)) {
+        if (isPrivateTreeIdV13(cell)) {
           treeCol = c;
           dataStart = i;
           break;
@@ -694,7 +792,7 @@ function parsePrivateExcelWorkbook(rows) {
   for (let i = dataStart; i < rows.length; i++) {
     const r = rows[i] || [];
     let tid = String(r[treeCol] || '').trim();
-    if (!PRIVATE_TREE_ID_RE.test(tid)) continue;
+    if (!isPrivateTreeIdV13(tid)) continue;
     tid = tid.replace(/\s*\(\*\)$/, '').trim();
     if (seen.has(tid)) continue;
     seen.add(tid);
@@ -739,7 +837,7 @@ function parseExcelWorkbook(rows) {
   for (let i = 0; i < Math.min(25, rows.length); i++) {
     for (let c = 0; c < (rows[i] || []).length; c++) {
       const probe = String(rows[i][c] || '').trim();
-      if (probe.startsWith('TG-T') || V10_CONSTRUCTION_STYLE_ID_RE.test(probe)) {
+      if (probe.startsWith('TG-T') || V10_CONSTRUCTION_STYLE_ID_RE.test(probe) || isV13LetterId(probe) || isV13SpecialId(probe)) {
         treeCol = c;
         dataStart = i;
         break;
@@ -812,7 +910,7 @@ function parseExcelWorkbook(rows) {
   for (let i = dataStart; i < rows.length; i++) {
     const r = rows[i] || [];
     let tid = String(r[treeCol] || '').trim();
-    if (!tid.startsWith('TG-T') && !V10_CONSTRUCTION_STYLE_ID_RE.test(tid)) continue;
+    if (!isConstructionTreeIdV13(tid)) continue;
     // v10: trailing (*) marks TPI in the schedule; the tree key is the bare number so photos T-1998_... match
     tid = tid.replace(/\s*\(\*\)$/, '').trim();
     trees.push({
@@ -868,7 +966,7 @@ function parsePrivateCoverHtml(html, rawText) {
         if (cells.length >= 4) { tid = cells[1]; loc = cells[2]; rec = cells[3]; }
         else if (cells.length >= 3) { tid = cells[0]; loc = cells[1]; rec = cells[2]; }
         tid = stripWordTreeMark(tid);
-        if (PRIVATE_TREE_ID_RE.test(tid) && rec) recommendRows.push({ tid, location: loc, recommendation: rec });
+        if (isPrivateTreeIdV13(tid) && rec) recommendRows.push({ tid, location: loc, recommendation: rec });
       });
       return;
     }
@@ -901,7 +999,7 @@ function parsePrivateCoverHtml(html, rawText) {
     if (header.includes('tree no') && header.includes('scientific') && header.includes('location')) {
       rows.slice(1).forEach(cells => {
         const tid = stripWordTreeMark(cells[0]);
-        if (PRIVATE_TREE_ID_RE.test(tid)) {
+        if (isPrivateTreeIdV13(tid)) {
           deadRows.push({ tid, sci: cells[1] || '', chi: cells[2] || '', location: cells[3] || '' });
         }
       });
@@ -917,7 +1015,7 @@ function parsePrivateCoverHtml(html, rawText) {
         const rawTid = tid;
         tid = stripWordTreeMark(tid);
         return { tid, location: loc, rawTid };
-      }).filter(x => PRIVATE_TREE_ID_RE.test(x.tid));
+      }).filter(x => isPrivateTreeIdV13(x.tid));
       if (!body.length) return;
       if (removalRows.length === 0) body.forEach(x => removalRows.push(x));
       else body.forEach(x => removedRows.push(x));
@@ -3146,6 +3244,7 @@ runBtn.onclick = async () => {
   statusEl.textContent = '讀取中...';
   forcedSurveyMode = null;
   modeAutoSelected = false;
+  v13ReadSpecialInput();
   runBtn.disabled = true;
   try {
     const excelFile = excelInput.files[0];
@@ -3194,6 +3293,26 @@ runBtn.onclick = async () => {
         forcedSurveyMode = 'private';
         modeAutoSelected = true;
       }
+      // v13: single-letter IDs (A11 / B25 / C08 / T021 ...) and user special IDs follow the sheet layout.
+      // Construction schedule layout => read with the Construction layout (missing basic photos still checked), even if T# would auto-switch to Private.
+      // Private layout => Private. Unknown layout => keep the v12 decision (T# keeps auto Private).
+      v13LayoutDecision = null;
+      if (getSelectedSurveyMode() === 'construction') {
+        const lay = v13LayoutOfRows(rows);
+        const cnt = v13CountNewIds(rows);
+        const ids0 = countTreeIdsInRows(rows);
+        const newIds = cnt.letter + cnt.special;
+        if (lay === 'construction' && cnt.nonLetterLegacy === 0 && (newIds > 0 || cnt.tnum > 0 || ids0.tg + ids0.extra > 0)) {
+          if (forcedSurveyMode === 'private') { forcedSurveyMode = null; modeAutoSelected = false; }
+          forcedSurveyMode = 'construction';
+          v13LayoutDecision = 'construction-layout';
+        } else if (lay === 'private' && newIds > 0 && forcedSurveyMode !== 'private' && detected !== 'construction') {
+          forcedSurveyMode = 'private';
+          modeAutoSelected = true;
+          v13LayoutDecision = 'private-layout';
+        }
+      }
+      if (typeof window !== 'undefined') window.__v13LayoutDecision = v13LayoutDecision;
       const parsed = parseExcelWorkbook(rows);
       trees = parsed.trees;
       excelBatch = parsed.excelBatch;
@@ -3221,6 +3340,7 @@ runBtn.onclick = async () => {
     if (isPrivateMode() && trees.length && Object.keys(treePhotos).length) {
       treePhotos = remapPrivatePhotoIds(treePhotos, trees);
     }
+    if (trees.length && Object.keys(treePhotos).length) treePhotos = v13AlignPhotoIdCase(treePhotos, trees);
 
     const photoBatch = detectBatchFromPhotoPaths(photoText || '');
     const wordBatch = coverMeta.wordBatch || detectBatchFromText(coverText);
