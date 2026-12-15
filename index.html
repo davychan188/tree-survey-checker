@@ -2,7 +2,7 @@
 <html lang="zh-HK">
 <head>
 <meta charset="UTF-8">
-<title>Tree Survey Data Checker v10</title>
+<title>Tree Survey Data Checker v12</title>
 <style>
   :root { --bg: #f5f7fa; --card: #fff; --primary: #1a73e8; --danger: #d93025; --ok: #188038; }
   * { box-sizing: border-box; }
@@ -50,7 +50,7 @@
 </head>
 <body>
 <div class="container">
-  <h1>Tree Survey Data Checker <span class="small">v10</span></h1>
+  <h1>Tree Survey Data Checker <span class="small">v12</span></h1>
   <div class="subtitle">檢查 Tree Assessment Schedule、Cover Report 與相片檔名一致性（HTML 版，無需安裝）</div>
 
   <div class="card" id="modeCard" style="padding:14px 20px;">
@@ -1872,8 +1872,13 @@ function refinePrivateMismatches(results, trees, treePhotos) {
         photoItems.push(part);
       });
     });
+    // v11: Stump is not counted on either side
     const remarkItems = splitRemarkItems(t.Remarks).filter(x => !x.empty).map(x => x.text)
-      .filter(x => !isBasicPhotoName(x) && !isPrivateViewPhotoName(x));
+      .filter(x => !isBasicPhotoName(x) && !isPrivateViewPhotoName(x))
+      .filter(x => !isStumpItem(x));
+    const photoItemsNoStump = photoItems.filter(p => !isStumpItem(p));
+    photoItems.length = 0;
+    photoItemsNoStump.forEach(p => photoItems.push(p));
 
     const uncovered = remarkItems.filter(rm => {
       if (photoItems.some(p => privatePhotoMatchesRemark(p, rm))) return false;
@@ -1892,6 +1897,53 @@ function refinePrivateMismatches(results, trees, treePhotos) {
     }
   });
   results.mismatches = out;
+}
+
+// ===== v11: Stump is not counted in「Remarks vs 相片」; removed trees are not checked for missing basic photos =====
+// A stump item is the item itself: "Stump", or a clear suffix variant of it (Stump_2, Stump 2, Stump (1), Stump #1, Stump close up).
+// Phrases that merely contain the word (e.g. "Stump sprout") are NOT treated as the stump item.
+function isStumpItem(text) {
+  const pl = normalizeSpaceCase(text).replace(/\s+/g, ' ').replace(/,+$/g, '').trim();
+  return /^stump(?:[_\s-]*\d+|\s*\(\d+\)|\s*#\d+|[_\s-]*close[\s-]*up)?$/.test(pl);
+}
+// Removed tree: Proposed Mitigation = Removed / Tree removed, or a Remarks item that is exactly "Removed" / "Tree removed"
+// (case-insensitive). Phrases such as "One of the main trunks was removed" or "removed due to ..." are NOT removed trees.
+function isRemovedRemarkItem(text) {
+  const n = normalizeSpaceCase(text).replace(/[.。]+$/, '').trim();
+  return n === 'removed' || n === 'tree removed';
+}
+function isRemovedTreeV11(t) {
+  if (!t) return false;
+  if (isRemovedMitigation(t.Proposed_Mitigation)) return true;
+  if (isRemovedRemarkItem(t.Remarks)) return true;
+  return splitRemarkItems(t.Remarks).filter(x => !x.empty).some(x => isRemovedRemarkItem(x.text));
+}
+
+// ===== v12: Removed trees are recorded with "-" in the Excel data fields by design =====
+// For a removed tree (same rule as v11: isRemovedTreeV11), do not report quality issues whose only cause is that designed "-":
+//   Height / DBH / Crown Spread 不是有效數字 when that field is "-";
+//   非死樹但 Form/Health/Structure 全為 "-";
+//   缺少代碼 a（低觀賞價值） when Suitability Remarks is "-".
+// Other issues on removed trees, the same "-" on non-removed trees, blank cells, coordinate issues and dead-tree rules are unchanged.
+function isDesignedDashV12(v) {
+  return String(v == null ? '' : v).trim() === '-';
+}
+function isRemovedDesignedDashIssueV12(i, t) {
+  if (!i || !t || !isRemovedTreeV11(t)) return false;
+  const issue = String(i.Issue || '');
+  if (issue === 'Height 不是有效數字') return isDesignedDashV12(t.Height);
+  if (issue === 'DBH 不是有效數字') return isDesignedDashV12(t.DBH);
+  if (issue === 'Crown Spread 不是有效數字') return isDesignedDashV12(t.Crown_Spread);
+  if (issue === '非死樹但 Form/Health/Structure 全為 "-"') {
+    return isDesignedDashV12(t.Form) && isDesignedDashV12(t.Health) && isDesignedDashV12(t.Structure);
+  }
+  if (issue === '缺少代碼 a（低觀賞價值）') return isDesignedDashV12(t.Suitability_Remarks);
+  return false;
+}
+function filterRemovedDesignedDashIssuesV12(issues, trees) {
+  const byId = {};
+  (trees || []).forEach(t => { if (!(t.Tree_No in byId)) byId[t.Tree_No] = t; });
+  return (issues || []).filter(i => !isRemovedDesignedDashIssueV12(i, byId[i.Tree]));
 }
 
 function runChecks(trees, treePhotos) {
@@ -1926,7 +1978,8 @@ function runChecks(trees, treePhotos) {
     });
     const missing = ['Tag', 'Whole view', 'Trunk base', 'Crown'].filter(r => !basics.has(r));
     // Private naming usually has bare ID + optional Crown/defect — do NOT require Tag/Whole view/Trunk base/Crown
-    const skipMissingBasic = isPrivateMode();
+    // v11: a removed tree has no Tag / Whole view / Trunk base / Crown, so do not report it as missing basic photos
+    const skipMissingBasic = isPrivateMode() || isRemovedTreeV11(t);
     if (missing.length && !skipMissingBasic) {
       const existing = ['Tag', 'Whole view', 'Trunk base', 'Crown'].filter(r => basics.has(r));
       // v4: a "missing" basic that exists only as a suffix variant (Crown_2, Tag (1) ...) is probably a rename, not a missing photo
@@ -1980,7 +2033,10 @@ function runChecks(trees, treePhotos) {
 
     const photoDefectNorms = photoDefectItems.map(x => normalizeSpaceCase(x.text));
 
-    const uncovered = remarkDefects.filter(orig => {
+    // v11: Stump is not counted on the Remarks side
+    const remarkDefectsCmp = remarkDefects.filter(x => !isStumpItem(x));
+
+    const uncovered = remarkDefectsCmp.filter(orig => {
       const rn = normalizeSpaceCase(orig);
       if (!rn) return false;
       // Exact match only (after splitting combined photo names)
@@ -1993,7 +2049,8 @@ function runChecks(trees, treePhotos) {
 
     // Extra: atomic photo items with no exact remark counterpart
     const remDefectNorms = remarkDefects.map(normalizeSpaceCase);
-    const extraItems = photoDefectItems.filter(x => {
+    // v11: Stump is not counted on the photo side
+    const extraItems = photoDefectItems.filter(x => !isStumpItem(x.text)).filter(x => {
       const pn = normalizeSpaceCase(x.text);
       if (!pn) return false;
       if (remDefectNorms.some(rn => rn === pn)) return false;
@@ -2019,6 +2076,7 @@ function runChecks(trees, treePhotos) {
 
     // Private: no photo list entry → covered by「Excel 有、相片無」; bare ID still compares defect descs
     const skipMismatchNoEntry = isPrivateMode() && !hasPhotoListEntry;
+    // v11: a row whose only mismatch was Stump is no longer a mismatch
     if (!skipMismatchNoEntry && (uncovered.length || extra.length || remarkArtifacts.length)) {
       mismatches.push({
         Tree_No: tid,
@@ -3231,6 +3289,8 @@ runBtn.onclick = async () => {
       results.largeSevereList = v7.listing;
       results.qualityIssues = results.qualityIssues.concat(v7.issues);
     }
+    // v12: drop quality issues caused by the designed "-" of removed trees (before 問題總表 is built)
+    results.qualityIssues = filterRemovedDesignedDashIssuesV12(results.qualityIssues, trees);
     results.issueSummary = buildIssueSummary(results);
 
     lastResults = results;
