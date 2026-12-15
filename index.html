@@ -2,7 +2,7 @@
 <html lang="zh-HK">
 <head>
 <meta charset="UTF-8">
-<title>Tree Survey Data Checker v13</title>
+<title>Tree Survey Data Checker v14</title>
 <style>
   :root { --bg: #f5f7fa; --card: #fff; --primary: #1a73e8; --danger: #d93025; --ok: #188038; }
   * { box-sizing: border-box; }
@@ -50,7 +50,7 @@
 </head>
 <body>
 <div class="container">
-  <h1>Tree Survey Data Checker <span class="small">v13</span></h1>
+  <h1>Tree Survey Data Checker <span class="small">v14</span></h1>
   <div class="subtitle">檢查 Tree Assessment Schedule、Cover Report 與相片檔名一致性（HTML 版，無需安裝）</div>
 
   <div class="card" id="modeCard" style="padding:14px 20px;">
@@ -3390,6 +3390,11 @@ runBtn.onclick = async () => {
     results.trees = trees;
     results.treePhotos = treePhotos;
     results.nonPhotoEntries = nonPhotoEntries;
+    // v14: Remarks vs photo mismatches are only meaningful when a photo list was provided.
+    // Without a photo list every Remarks item would be reported as uncovered (only punctuation differs: "," vs "; ").
+    // A photo list counts as provided if photo paths/files were supplied, even if nothing matched or only non-photo entries were listed.
+    results.photoListProvided = !!(hasPhotos && photoText) || Object.keys(treePhotos || {}).length > 0 || (nonPhotoEntries || []).length > 0;
+    if (!results.photoListProvided) results.mismatches = [];
     results.batchInfo = batchInfo;
     results.wordProse = isPrivateMode()
       ? [].concat(coverMeta.dateIssues || [], coverMeta.speciesSpellIssues || [])
